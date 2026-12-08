@@ -613,11 +613,29 @@ it.effect("tells a font's missing characters from its character map, past those 
   Effect.gen(function* () {
     const bytes = yield* (yield* FileSystem.FileSystem).readFile(fileURLToPath(inter))
     const metrics = yield* Metrics.parse(bytes, "Inter")
-    // Cyrillic, which corte doesn't measure, is in Inter; Japanese and emoji aren't. Spaces and an
-    // emoji's joiner draw nothing either way.
+    // Cyrillic is in Inter; Japanese and emoji aren't. Spaces and an emoji's joiner draw nothing either way.
     expect(Metrics.missing(metrics, "Жук 映画 🎬‍✓")).toEqual(["映", "画", "🎬"])
     // A variation selector picks how the character before it is drawn: it needs no glyph of its own.
     expect(Metrics.missing(metrics, "✓\uFE0F ✓\uFE0E")).toEqual([])
+  }).pipe(Effect.provide(services)),
+)
+
+it.effect("measures real glyph advances for extended Latin and Cyrillic mapped by the font", () =>
+  Effect.gen(function* () {
+    const bytes = yield* (yield* FileSystem.FileSystem).readFile(fileURLToPath(inter))
+    const metrics = yield* Metrics.parse(bytes, "Inter")
+    // Polish diacritics outside Latin-1 (U+0104..U+017C) and Cyrillic must use their real hmtx
+    // advances rather than falling back to the average width.
+    for (const ch of ["ą", "ć", "ę", "ł", "ń", "ś", "ź", "ż", "Ł", "Ż", "Ж"]) {
+      expect(metrics.advances[ch]).toBeDefined()
+    }
+    // Narrow "ł" must be measurably narrower than wide "Ż" and "Ж" in proportional Inter.
+    expect(metrics.advances["ł"]!).toBeLessThan(metrics.advances["Ż"]! - 0.2)
+    expect(metrics.advances["ł"]!).toBeLessThan(metrics.advances["Ж"]! - 0.4)
+    expect(metrics.advances["ł"]).not.toBe(metrics.fallback)
+    // An explicit character list still restricts what parse measures.
+    const subset = yield* Metrics.parse(bytes, "Inter", ["a", "b"])
+    expect(Object.keys(subset.advances).sort()).toEqual(["a", "b"])
   }).pipe(Effect.provide(services)),
 )
 

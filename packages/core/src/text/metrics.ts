@@ -317,8 +317,13 @@ export const namesOf = (
 /** A font that reads, but lacks what text is measured with. */
 const lacking = (problem: Problem) => Result.fail(new FontMetricsError({ problem }))
 
-/** Reads the advance widths of `characters` from TrueType or OpenType font bytes. */
-export const parse = (bytes: Uint8Array, family: string, characters: ReadonlyArray<string> = defaultCharacters) =>
+/**
+ * Reads advance widths from TrueType or OpenType font bytes. When `characters` is omitted, every
+ * printable code point the font's character map covers is measured from `hmtx`, so extended Latin
+ * (Polish, Czech, Turkish, Vietnamese, …), Cyrillic, Greek, punctuation and other scripts use their
+ * real glyph widths instead of falling back to the average width.
+ */
+export const parse = (bytes: Uint8Array, family: string, characters?: ReadonlyArray<string>) =>
   Effect.try({
     try: (): Result.Result<Metrics, FontMetricsError> => {
       const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
@@ -346,31 +351,49 @@ export const parse = (bytes: Uint8Array, family: string, characters: ReadonlyArr
       if (glyphOf === undefined || unitsPerEm === 0 || longMetrics === 0) {
         return lacking("NoCharacterMap")
       }
+      const covers = coverage(glyphOf, view, cmap)
       const advances: Record<string, number> = {}
-      for (const character of characters) {
-        const glyph = glyphOf(character.codePointAt(0) ?? 0)
-        if (glyph === 0) continue
+      const measureCode = (code: number) => {
+        const glyph = glyphOf(code)
+        if (glyph === 0) return
         const advance = view.getUint16(hmtx + 4 * Math.min(glyph, longMetrics - 1))
-        advances[character] = Math.round((advance / unitsPerEm) * 10_000) / 10_000
+        advances[String.fromCodePoint(code)] = Math.round((advance / unitsPerEm) * 10_000) / 10_000
+      }
+      if (characters !== undefined) {
+        for (const character of characters) {
+          const code = character.codePointAt(0)
+          if (code !== undefined) measureCode(code)
+        }
+      } else {
+        for (const [start, end] of covers) {
+          for (let code = start; code <= end; code++) {
+            // Skip ASCII/C1 control codes; measure every printable mapped glyph.
+            if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) continue
+            measureCode(code)
+          }
+        }
       }
       const widths = Object.values(advances)
       if (widths.length === 0) return lacking("NoCharacters")
-      const fallback = Math.round((widths.reduce((total, width) => total + width, 0) / widths.length) * 10_000) / 10_000
+      // Keep the fallback width anchored to the default Latin sample when present, falling back to
+      // all measured glyphs for single-script non-Latin fonts.
+      const sampleWidths: Array<number> = []
+      if (characters === undefined) {
+        for (const character of defaultCharacters) {
+          const value = advances[character]
+          if (value !== undefined) sampleWidths.push(value)
+        }
+      }
+      const fallbackPool = sampleWidths.length > 0 ? sampleWidths : widths
+      const fallback =
+        Math.round((fallbackPool.reduce((total, width) => total + width, 0) / fallbackPool.length) * 10_000) / 10_000
       const em = (units: number) => Math.round((units / unitsPerEm) * 10_000) / 10_000
       const face: Face = {
         family: realFamily,
         weight: weight === 0 ? 400 : weight,
         style: italic ? "italic" : "normal",
       }
-      return Result.succeed({
-        family,
-        face,
-        advances,
-        fallback,
-        ascent: em(ascender),
-        descent: em(-descender),
-        covers: coverage(glyphOf, view, cmap),
-      })
+      return Result.succeed({ family, face, advances, fallback, ascent: em(ascender), descent: em(-descender), covers })
     },
     catch: (cause) => new FontMetricsError({ problem: "Malformed", cause }),
   }).pipe(Effect.flatMap(Effect.fromResult))

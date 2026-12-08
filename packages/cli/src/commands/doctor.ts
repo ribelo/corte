@@ -76,14 +76,20 @@ export const checks = Effect.gen(function* () {
     )
     const version = yield* versionOf("ffmpeg", ["-version"])
     if (Option.isNone(version)) return ready(false, "not found")
-    const h264 = yield* spawner
+    const encoders = yield* spawner
       .string(ChildProcess.make("ffmpeg", ["-hide_banner", "-encoders"], { stdin: "ignore", stderr: "ignore" }))
-      .pipe(
-        Effect.map((list) => / libx264 /.test(list)),
-        Effect.orElseSucceed(() => false),
-      )
+      .pipe(Effect.orElseSucceed(() => ""))
+    const h264 = / libx264 /.test(encoders)
+    const available = [
+      ...(h264 ? ["libx264"] : []),
+      ...(/ h264_nvenc /.test(encoders) ? ["h264_nvenc"] : []),
+      ...(/ h264_videotoolbox /.test(encoders) ? ["h264_videotoolbox"] : []),
+    ]
     const number = version.value.replace(/^ffmpeg version /, "").split(" ")[0] ?? version.value
-    return ready(h264, `${number}${h264 ? ", with libx264" : ", without libx264: MP4 needs it"}`)
+    return ready(
+      h264,
+      `${number}${available.length > 0 ? `, with ${available.join(", ")}` : ", without libx264: MP4 needs it"}`,
+    )
   })
   const gpu = Effect.gen(function* () {
     const ready = check(

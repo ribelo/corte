@@ -51,6 +51,15 @@ import * as Soundtrack from "./soundtrack.ts"
 export const Format = Schema.Literals(["mp4", "mov", "webm", "gif"])
 export type Format = typeof Format.Type
 
+/**
+ * The H.264 encoder FFmpeg uses for MP4 output: `libx264` on the CPU (default), `h264_nvenc` on
+ * NVIDIA GPUs, or `h264_videotoolbox` on macOS.
+ *
+ * @category rendering
+ */
+export const H264Encoder = Schema.Literals(["libx264", "h264_nvenc", "h264_videotoolbox"])
+export type H264Encoder = typeof H264Encoder.Type
+
 // Why FFmpeg didn't write the movie.
 
 /**
@@ -216,17 +225,23 @@ const markedBt709 = ["-vf", "setparams=color_primaries=bt709:color_trc=iec61966-
 // any encoder, and each one more would only hold another frame's pixels.
 const framesConverting = 2
 
-const videoArgs = (format: Format, converted: boolean): ReadonlyArray<string> => {
+const mp4EncoderArgs = (encoder: H264Encoder): ReadonlyArray<string> => {
+  switch (encoder) {
+    case "libx264":
+      return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]
+    case "h264_nvenc":
+      return ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "18", "-b:v", "0", "-bf", "0"]
+    case "h264_videotoolbox":
+      return ["-c:v", "h264_videotoolbox", "-q:v", "65"]
+  }
+}
+
+const videoArgs = (format: Format, converted: boolean, encoder: H264Encoder = "libx264"): ReadonlyArray<string> => {
   switch (format) {
     case "mp4":
       return [
         ...(converted ? markedBt709 : bt709),
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "18",
+        ...mp4EncoderArgs(encoder),
         "-pix_fmt",
         "yuv420p",
         "-movflags",
@@ -297,6 +312,8 @@ export interface WriteOptions<E> {
    */
   readonly soundtrack?: string | undefined
   readonly title?: string | undefined
+  /** H.264 encoder for MP4 output (`libx264` by default). Ignored for MOV, WebM and GIF. */
+  readonly encoder?: H264Encoder | undefined
 }
 
 /**
@@ -311,6 +328,7 @@ export const write = Effect.fn("Movie.write")(function* <E>({
   frames,
   soundtrack,
   title,
+  encoder = "libx264",
 }: WriteOptions<E>) {
   const { width, height, fps, durationInFrames } = yield* decodeSpec(video)
   const format = formatOf(output)
@@ -354,7 +372,7 @@ export const write = Effect.fn("Movie.write")(function* <E>({
           : [
               "-force_key_frames",
               `expr:${keyframes.map((frame) => `eq(n,${frame})`).join("+")}`,
-              ...(format === "mp4" ? ["-forced-idr", "1"] : []),
+              ...(format === "mp4" && encoder !== "h264_videotoolbox" ? ["-forced-idr", "1"] : []),
             ]
       const toYuv = format === "mp4" ? yield* Yuv.toYuv420 : Option.none<Yuv.ToYuv420>()
       yield* Effect.annotateCurrentSpan({
@@ -437,7 +455,7 @@ export const write = Effect.fn("Movie.write")(function* <E>({
           ...(title === undefined ? [] : ["-metadata", `title=${title}`]),
           "-threads",
           String(threads),
-          ...videoArgs(format, Option.isSome(toYuv)),
+          ...videoArgs(format, Option.isSome(toYuv), encoder),
           ...cuts,
           temporary,
         ],
@@ -861,6 +879,8 @@ export interface SinkOptions extends Selection, Delivery {
   readonly title?: string | undefined
   /** `false` leaves the sound out, for parts whose soundtrack is laid under them when they're joined. */
   readonly audio?: boolean | undefined
+  /** H.264 encoder for MP4 output (`libx264` by default). Ignored for MOV, WebM and GIF. */
+  readonly encoder?: H264Encoder | undefined
 }
 
 /**
@@ -939,6 +959,7 @@ export const sink = <E>(
         frames: pictures,
         soundtrack: Option.getOrUndefined(sound),
         title,
+        encoder: options.encoder,
       })
       const end: Sink.End<EncoderTimings> = [timings]
       return end

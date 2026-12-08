@@ -164,3 +164,73 @@ it.live("cancels FFmpeg and discards the movie it staged on interruption", () =>
     expect(yield* fs.readFileString(output)).toBe("previous output")
   }).pipe(Effect.provide(services)),
 )
+
+it.live("encodes MP4 with h264_nvenc and BT.709 color accuracy when NVENC is available", () =>
+  Effect.gen(function* () {
+    const processes = yield* ChildProcessSpawner.ChildProcessSpawner
+    const encoders = yield* processes
+      .string(ChildProcess.make("ffmpeg", ["-hide_banner", "-encoders"], { stdin: "ignore", stderr: "ignore" }))
+      .pipe(Effect.orElseSucceed(() => ""))
+    const fs = yield* FileSystem.FileSystem
+    const hasGpu = yield* fs.exists("/dev/nvidiactl").pipe(Effect.orElseSucceed(() => false))
+    if (!/ h264_nvenc /.test(encoders) || !hasGpu) return
+
+    const path = yield* Path.Path
+    const directory = yield* fs.makeTempDirectoryScoped()
+    const output = path.join(directory, "nvenc.mp4")
+    // NVENC requires frame dimensions above hardware minimum (e.g. 145x49); use 320x180.
+    const nvVideo = { width: 320, height: 180, fps: 30, durationInFrames: 6 }
+    const frame = new Uint8Array(nvVideo.width * nvVideo.height * 4)
+    for (let i = 0; i < frame.length; i += 4) {
+      frame.set((i / 4) % nvVideo.width < nvVideo.width / 2 ? [255, 0, 0, 255] : [128, 128, 128, 255], i)
+    }
+    yield* Movie.write({
+      video: nvVideo,
+      output,
+      encoder: "h264_nvenc",
+      frames: Stream.fromIterable(Array.from({ length: nvVideo.durationInFrames }, () => frame)),
+    })
+
+    const tags = yield* processes.string(
+      ChildProcess.make("ffprobe", [
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=color_range,color_space,color_primaries,color_transfer",
+        "-of",
+        "json",
+        output,
+      ]),
+    )
+    const [{ color_range: _, ...marked }] = (yield* Schema.decodeEffect(colour)(tags)).streams
+    expect(marked).toEqual({ color_space: "bt709", color_primaries: "bt709", color_transfer: "iec61966-2-1" })
+
+    const decoded = path.join(directory, "nvenc.rgb")
+    const read = processes.exitCode(
+      ChildProcess.make("ffmpeg", [
+        "-v",
+        "error",
+        "-i",
+        output,
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=in_color_matrix=bt709:in_range=tv",
+        "-pix_fmt",
+        "rgb24",
+        "-f",
+        "rawvideo",
+        decoded,
+      ]),
+    )
+    expect(yield* read).toBe(0)
+    const rgb = yield* fs.readFile(decoded)
+    const at = (x: number) => [...rgb.subarray((90 * nvVideo.width + x) * 3, (90 * nvVideo.width + x) * 3 + 3)]
+    const off = (got: ReadonlyArray<number>, want: ReadonlyArray<number>) =>
+      got.reduce((sum, value, i) => sum + Math.abs(value - (want[i] ?? 0)), 0)
+    expect(off(at(40), [255, 0, 0])).toBeLessThanOrEqual(4)
+    expect(off(at(280), [128, 128, 128])).toBeLessThanOrEqual(4)
+  }).pipe(Effect.provide(services)),
+)

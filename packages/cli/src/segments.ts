@@ -137,6 +137,7 @@ export const render = Effect.fnUntraced(function* <E>({
   output,
   silent,
   parallel,
+  encoder = "libx264",
   monitor,
   measured,
 }: {
@@ -151,6 +152,7 @@ export const render = Effect.fnUntraced(function* <E>({
   readonly output: string
   readonly silent: boolean
   readonly parallel: number
+  readonly encoder?: Movie.H264Encoder | undefined
   readonly monitor: Monitor.Monitor
   readonly measured: CliMeasure.Measured
 }) {
@@ -183,7 +185,7 @@ export const render = Effect.fnUntraced(function* <E>({
       .filter((start) => start > 0 && start < span.durationInFrames),
   )
   const cuts = Reuse.cutsOf(keys, starts, Reuse.lengthsAt(fps))
-  const encoding = JSON.stringify([yield* ffmpegVersion, format, width, height, Rate.ratio(fps)])
+  const encoding = JSON.stringify([yield* ffmpegVersion, format, encoder, width, height, Rate.ratio(fps)])
   const segments = yield* Effect.forEach(cuts, (from, index) =>
     Effect.gen(function* () {
       const to = cuts[index + 1] ?? span.durationInFrames
@@ -252,7 +254,7 @@ export const render = Effect.fnUntraced(function* <E>({
           parts: measured.take(frame.frame),
         }),
       ),
-      Stream.run(Movie.sink(prepared, { span: runSpan, output: file, audio: false })),
+      Stream.run(Movie.sink(prepared, { span: runSpan, output: file, audio: false, encoder })),
       Effect.provideService(MovieInternal.KeyframesAt, inner),
       Effect.provideService(MovieInternal.FramesInFlight, parallel),
       Effect.provideService(Rasterizer.Rasterizer, rasterizer),

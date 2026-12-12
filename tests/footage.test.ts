@@ -858,5 +858,163 @@ describe("Footage", () => {
         )
         expect(roleMuted).toEqual([])
       }).pipe(Effect.scoped, Effect.provide(services)),
+    30_000,
+  )
+
+  it.effect(
+    "scopes a nest's footage check to the local windows played in the selected scene or range",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem
+        const directory = yield* fs.makeTempDirectoryScoped()
+        const { file } = yield* recording(directory, "demo", { rate: "30" })
+        const Demo = Assets.video("Demo", file)
+        const nestBuilt: Array<string> = []
+        const Inside = (label: string) =>
+          Video.view({
+            name: label,
+            reads: { time: Video.Time },
+            view: (h) => {
+              nestBuilt.push(`${label}:${h.reads.time.frame}`)
+              return h.rect.geometry({ width: 64, height: 36 }).style({ fill: "#111111" })
+            },
+          })
+        const InsideA = Inside("InsideA")
+        const InsideB = Inside("InsideB")
+        const InsideC = Inside("InsideC")
+        const nestedScoped = yield* Composition.prepare(
+          Film.composition({
+            video,
+            assets: { ...assets, videos: [Demo] },
+            timeline: () =>
+              Effect.gen(function* () {
+                const inset = yield* Film.nest(
+                  "inset",
+                  Effect.gen(function* () {
+                    yield* Film.shot(
+                      InsideA,
+                      Effect.gen(function* () {
+                        const clip = yield* Footage.play(Demo, { to: "1 second" })
+                        yield* Film.until(clip.end)
+                      }),
+                      { key: "first" },
+                    )
+                    yield* Film.shot(InsideB, Effect.sleep("1 second"), { key: "middle" })
+                    yield* Film.shot(
+                      InsideC,
+                      Effect.gen(function* () {
+                        const clip = yield* Footage.play(Demo, { to: "1 second" })
+                        yield* Film.until(clip.end)
+                      }),
+                      { key: "last" },
+                    )
+                  }),
+                  { size: { width: 64, height: 36 } },
+                )
+                // Only the clean middle second of inset is played here.
+                yield* shotOf(Footage.play(inset, { from: "1 second", to: "2 seconds" }), "middle-slice")
+                // Two disjoint placements of inset: first half of Shot 1 and first half of Shot 3.
+                yield* Film.shot(
+                  Black,
+                  Effect.gen(function* () {
+                    const firstHalf = yield* Footage.play(inset, { from: "0 seconds", to: "0.5 seconds" })
+                    yield* Film.until(firstHalf.end)
+                    const lastHalf = yield* Footage.play(inset, { from: "2 seconds", to: "2.5 seconds" })
+                    yield* Film.until(lastHalf.end)
+                  }),
+                  { key: "two-slices" },
+                )
+                // Two overlapping placements of inset: [0s..0.4s) and [0.2s..0.6s) merge into frames 0..17 once.
+                yield* Film.shot(
+                  Black,
+                  Effect.gen(function* () {
+                    const first = yield* Footage.play(inset, { from: "0 seconds", to: "0.4 seconds" })
+                    yield* Film.until(first.end)
+                    const second = yield* Footage.play(inset, { from: "0.2 seconds", to: "0.6 seconds" })
+                    yield* Film.until(second.end)
+                  }),
+                  { key: "overlapping-slices" },
+                )
+                yield* Film.shot(Black, Effect.sleep("1 second"), { key: "plain" })
+              }),
+          }),
+          undefined,
+        )
+        // Shot without the nest skips it completely.
+        nestBuilt.length = 0
+        const plainShot = yield* Check.check(nestedScoped, { scene: "plain" })
+        expect(plainShot.footage).toEqual([])
+        expect(nestBuilt).toEqual([])
+        // Shot playing only the clean middle second builds only InsideB and reports no warnings from InsideA/InsideC.
+        nestBuilt.length = 0
+        const middleShot = yield* Check.check(nestedScoped, { scene: "middle-slice" })
+        expect(middleShot.footage).toEqual([])
+        expect([...new Set(nestBuilt)]).toEqual(Array.from({ length: 30 }, (_, frame) => `InsideB:${frame}`))
+        // Shot with two disjoint placements builds only those two 15-frame windows and reports both unseen clips.
+        nestBuilt.length = 0
+        const twoSlices = yield* Check.check(nestedScoped, { scene: "two-slices" })
+        expect(
+          twoSlices.footage.map(({ code, video, nest, shot, firstFrame, lastFrame, frames }) => ({
+            code,
+            video,
+            nest,
+            shot,
+            firstFrame,
+            lastFrame,
+            frames,
+          })),
+        ).toEqual([
+          {
+            code: "footage_unseen",
+            video: "inset",
+            nest: undefined,
+            shot: "two-slices",
+            firstFrame: 30,
+            lastFrame: 44,
+            frames: 15,
+          },
+          {
+            code: "footage_unseen",
+            video: "inset",
+            nest: undefined,
+            shot: "two-slices",
+            firstFrame: 45,
+            lastFrame: 59,
+            frames: 15,
+          },
+          {
+            code: "footage_unseen",
+            video: "Demo",
+            nest: "inset",
+            shot: "first",
+            firstFrame: 0,
+            lastFrame: 14,
+            frames: 15,
+          },
+          {
+            code: "footage_unseen",
+            video: "Demo",
+            nest: "inset",
+            shot: "last",
+            firstFrame: 60,
+            lastFrame: 74,
+            frames: 15,
+          },
+        ])
+        expect(nestBuilt).toEqual([
+          ...Array.from({ length: 15 }, (_, frame) => `InsideA:${frame}`),
+          ...Array.from({ length: 15 }, (_, frame) => `InsideC:${frame}`),
+        ])
+        // Overlapping placements merge into one ascending frame span with no duplicate frame builds.
+        nestBuilt.length = 0
+        const overlapping = yield* Check.check(nestedScoped, { scene: "overlapping-slices" })
+        expect(nestBuilt).toEqual(Array.from({ length: 18 }, (_, frame) => `InsideA:${frame}`))
+        expect(
+          overlapping.footage
+            .filter(({ nest }) => nest === "inset")
+            .map(({ code, video, firstFrame, lastFrame, frames }) => ({ code, video, firstFrame, lastFrame, frames })),
+        ).toEqual([{ code: "footage_unseen", video: "Demo", firstFrame: 0, lastFrame: 17, frames: 18 }])
+      }).pipe(Effect.scoped, Effect.provide(services)),
+    30_000,
   )
 })

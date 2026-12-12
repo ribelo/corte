@@ -137,7 +137,7 @@ export const render = Effect.fnUntraced(function* <E>({
   output,
   silent,
   parallel,
-  encoder = "libx264",
+  encoder,
   monitor,
   measured,
 }: {
@@ -185,7 +185,14 @@ export const render = Effect.fnUntraced(function* <E>({
       .filter((start) => start > 0 && start < span.durationInFrames),
   )
   const cuts = Reuse.cutsOf(keys, starts, Reuse.lengthsAt(fps))
-  const encoding = JSON.stringify([yield* ffmpegVersion, format, encoder, width, height, Rate.ratio(fps)])
+  const encoding = JSON.stringify([
+    yield* ffmpegVersion,
+    format,
+    ...(format === "mp4" ? [encoder ?? "libx264"] : []),
+    width,
+    height,
+    Rate.ratio(fps),
+  ])
   const segments = yield* Effect.forEach(cuts, (from, index) =>
     Effect.gen(function* () {
       const to = cuts[index + 1] ?? span.durationInFrames

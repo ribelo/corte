@@ -3,7 +3,7 @@ import { Effect, FileSystem, Schema } from "effect"
 import { Assets, Composition, Film, Pixels, Scene, Video } from "corte-video"
 import { assets, inter } from "../examples/hello-video/settings.ts"
 import * as Check from "../packages/cli/src/reading/check.ts"
-import { services, withCache } from "./support.ts"
+import { services, skiaOver, withCache } from "./support.ts"
 
 // `corte check` builds every frame's Scene IR, draws nothing, and names everything a render would
 // stop at: what a frame draws that the composition doesn't declare, and the frames that don't build.
@@ -136,6 +136,32 @@ describe("corte check", () => {
       expect(hidden.picture).toEqual([])
       expect(hidden.broken.map(({ firstFrame, frames }) => [firstFrame, frames])).toEqual([[0, 10]])
       expect(hidden.broken[0]?.message).toMatch(/^Text "Hi" at r~0 in frame 0 has no font: /)
+
+      const Nested = Video.view({
+        name: "Nested",
+        view: (h) =>
+          h.layer.children(
+            h.pixels
+              .source(Stripes.with({}))
+              .geometry({ width: 80, height: 40 })
+              .children(h.texture.name("title").geometry({ width: 80, height: 40 }).children(Hidden(h, {}))),
+          ),
+      })
+      const prepared = yield* Composition.prepare(
+        Film.composition({
+          video: { width: 80, height: 40, fps: 10 },
+          assets: { sources: [Stripes] },
+          timeline: () => Film.shot(Nested, Effect.sleep("1 second")),
+        }),
+      )
+      const nested = yield* Check.check(prepared)
+      const frame = Composition.FrameIndex.make(0)
+      const { canvas } = yield* skiaOver(prepared.assets)
+      const failure = yield* Effect.flip(canvas.rgba(yield* prepared.sceneAt(frame)))
+      if (failure._tag !== "TextWithoutFontError") return yield* Effect.die(failure)
+      expect(failure.node).toContain(":0.")
+      expect(nested.picture).toEqual([])
+      expect(nested.broken).toMatchObject([{ firstFrame: 0, frames: 10, message: failure.inFrame(frame).message }])
     }).pipe(withCache, Effect.scoped, Effect.provide(services)),
   )
 
@@ -952,6 +978,203 @@ describe("corte check", () => {
         ["text_overflow", "Long", 0, 8],
         ["text_overflow", undefined, 8, 4],
       ])
+    }).pipe(Effect.provide(services)),
+  )
+
+  it.effect(
+    "reports every child squeezed smaller than it measures on every frame it shows, not only while moving",
+    () =>
+      Effect.gen(function* () {
+        // Three 60 px items in a 120 px column: each is placed in 40 px, so every item overflows its
+        // own box even though the first two stay inside the column's 120 px height. The second item
+        // slides in on the first two frames and holds still after; the fourth column clips its items.
+        const Squeezed = Video.view({
+          name: "Squeezed",
+          reads: { time: Video.Time },
+          view: (h) => {
+            const { frame } = h.reads.time
+            const item = (style: {
+              readonly translate?: { readonly x: number; readonly y: number }
+              readonly clip?: "box"
+            }) =>
+              h.group
+                .column()
+                .style(style)
+                .children(
+                  h.rect.geometry({ width: 100, height: 30 }).style({ fill: "#FFFFFF" }),
+                  h.rect.geometry({ width: 100, height: 30 }).style({ fill: "#CCCCCC" }),
+                )
+            return h.group.row({ gap: 20 }).children(
+              h.group
+                .column()
+                .geometry({ width: 100, height: 120 })
+                .children(item({}), item(frame < 2 ? { translate: { x: -10, y: 0 } } : {}), item({})),
+              // Clipped to its own box, a squeezed item shows nothing past it.
+              h.group
+                .column()
+                .geometry({ width: 100, height: 120 })
+                .children(item({ clip: "box" }), item({ clip: "box" }), item({ clip: "box" })),
+            )
+          },
+        })
+        const prepared = yield* Composition.prepare(
+          Film.composition({
+            video: { width: 300, height: 200, fps: 10 },
+            assets,
+            timeline: () => Film.shot(Squeezed, Effect.sleep("0.6 seconds")),
+          }),
+        )
+        const { picture } = yield* Check.check(prepared)
+        expect(
+          picture.map(({ code, node, firstFrame, lastFrame, frames, within }) => [
+            code,
+            node,
+            firstFrame,
+            lastFrame,
+            frames,
+            within,
+          ]),
+        ).toEqual([
+          ["layout_overflow", "r.0.0", 0, 5, 6, { left: 0, top: 0, right: 100, bottom: 40 }],
+          ["layout_overflow", "r.0.1", 0, 5, 6, { left: -10, top: 40, right: 90, bottom: 80 }],
+          ["layout_overflow", "r.0.2", 0, 5, 6, { left: 0, top: 80, right: 100, bottom: 120 }],
+        ])
+      }).pipe(Effect.provide(services)),
+  )
+
+  it.effect("checks only one scene or range, without building frames outside it", () =>
+    Effect.gen(function* () {
+      const built: Array<string> = []
+      const Intro = Video.view({
+        name: "Intro",
+        reads: { time: Video.Time },
+        view: (h) => {
+          built.push(`Intro:${h.reads.time.frame}`)
+          if (h.reads.time.frame === 3) throw new Error("Intro exploded")
+          return h.label
+            .geometry({ at: { x: 10, y: 20 }, anchor: { y: "baseline" } })
+            .style({ font: Mono })
+            .children("intro")
+        },
+      })
+      const Clean = Video.view({
+        name: "Clean",
+        reads: { time: Video.Time },
+        view: (h) => {
+          built.push(`Clean:${h.reads.time.frame}`)
+          return h.rect.geometry({ width: 80, height: 40 }).style({ fill: "#112233" })
+        },
+      })
+      const Lot = Video.view({
+        name: "Lot",
+        reads: { time: Video.Time },
+        view: (h) => {
+          built.push(`Lot:${h.reads.time.frame}`)
+          return h.label
+            .geometry({ at: { x: 60, y: 20 }, anchor: { y: "baseline" } })
+            .style({ fontSize: 16 })
+            .children("Overflowing")
+        },
+      })
+      const prepared = yield* Composition.prepare(
+        Film.composition({
+          video: { width: 80, height: 40, fps: 10 },
+          assets,
+          timeline: () =>
+            Effect.gen(function* () {
+              yield* Film.shot(Intro, Effect.sleep("1 second"))
+              yield* Film.shot(Clean, Effect.sleep("1 second"))
+              yield* Film.shot(Lot, Effect.sleep("1 second"))
+            }),
+        }),
+      )
+
+      // One clean shot: builds only its frames, reports relative progress, and ignores Intro and Lot.
+      built.length = 0
+      const progress: Array<number> = []
+      const clean = yield* Check.check(prepared, {
+        scene: "Clean",
+        checked: (done) => Effect.sync(() => void progress.push(done)),
+      })
+      expect(clean).toEqual({
+        frames: 10,
+        startFrame: 10,
+        endFrame: 20,
+        undeclared: [],
+        broken: [],
+        picture: [],
+        footage: [],
+      })
+      expect(built).toEqual(Array.from({ length: 10 }, (_, frame) => `Clean:${frame}`))
+      expect(progress).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+
+      // A shot with still text past the edge: attributes its first frame cleanly without crossing startFrame.
+      built.length = 0
+      const lot = yield* Check.check(prepared, { scene: "Lot" })
+      expect(lot.frames).toBe(10)
+      expect(lot.startFrame).toBe(20)
+      expect(lot.endFrame).toBe(30)
+      expect(lot.undeclared).toEqual([])
+      expect(lot.broken).toEqual([])
+      expect(
+        lot.picture.map(({ code, shot, firstFrame, lastFrame, frames }) => [code, shot, firstFrame, lastFrame, frames]),
+      ).toEqual([["text_off_frame", "Lot", 20, 29, 10]])
+      expect(built).toEqual(Array.from({ length: 10 }, (_, frame) => `Lot:${frame}`))
+
+      // A span inside a scene: frames local to the scene, reported in composition frames, never before startFrame.
+      built.length = 0
+      const sub = yield* Check.check(prepared, {
+        scene: "Lot",
+        span: { startFrame: Composition.FrameIndex.make(2), durationInFrames: 5 },
+      })
+      expect(sub.frames).toBe(5)
+      expect(sub.startFrame).toBe(22)
+      expect(sub.endFrame).toBe(27)
+      expect(
+        sub.picture.map(({ code, shot, firstFrame, lastFrame, frames }) => [code, shot, firstFrame, lastFrame, frames]),
+      ).toEqual([["text_off_frame", "Lot", 22, 26, 5]])
+      expect(built).toEqual(["Lot:2", "Lot:3", "Lot:4", "Lot:5", "Lot:6"])
+
+      // A span across two shots: reports only findings in the span.
+      built.length = 0
+      const across = yield* Check.check(prepared, {
+        span: { startFrame: Composition.FrameIndex.make(15), durationInFrames: 10 },
+      })
+      expect(across.frames).toBe(10)
+      expect(across.startFrame).toBe(15)
+      expect(across.endFrame).toBe(25)
+      expect(
+        across.picture.map(({ code, shot, firstFrame, lastFrame, frames }) => [
+          code,
+          shot,
+          firstFrame,
+          lastFrame,
+          frames,
+        ]),
+      ).toEqual([["text_off_frame", "Lot", 20, 24, 5]])
+      expect(built).toEqual([
+        "Clean:5",
+        "Clean:6",
+        "Clean:7",
+        "Clean:8",
+        "Clean:9",
+        "Lot:0",
+        "Lot:1",
+        "Lot:2",
+        "Lot:3",
+        "Lot:4",
+      ])
+
+      // Unknown scene and out-of-range span fail with FrameError.
+      const unknown = yield* Effect.flip(Check.check(prepared, { scene: "Missing" }))
+      expect(unknown.reason._tag).toBe("UnknownSceneError")
+      const past = yield* Effect.flip(
+        Check.check(prepared, {
+          scene: "Clean",
+          span: { startFrame: Composition.FrameIndex.make(5), durationInFrames: 10 },
+        }),
+      )
+      expect(past.reason._tag).toBe("FrameOutOfRangeError")
     }).pipe(Effect.provide(services)),
   )
 })

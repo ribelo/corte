@@ -1,10 +1,14 @@
 import * as Config from "effect/Config"
 import * as Effect from "effect/Effect"
+import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as Path from "effect/Path"
+import * as Stream from "effect/Stream"
 import * as Command from "effect/cli/Command"
 import * as ChildProcess from "effect/process/ChildProcess"
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
+import * as Movie from "@corte/core/Movie"
 import * as Pixels from "@corte/core/Pixels"
 import * as Generators from "../generate/generators.ts"
 import { answer } from "../terminal/answer.ts"
@@ -59,6 +63,25 @@ const has = (name: string) =>
     Effect.orElseSucceed(() => false),
   )
 
+// FFmpeg can list an encoder that can't start on the machine. Write a short MP4 with the actual
+// render settings to check the driver and encoder together. The size works with NVENC's minimums.
+const noEncoders: ReadonlyArray<Movie.H264Encoder> = []
+const usableEncoders = Effect.fnUntraced(function* (registered: ReadonlyArray<Movie.H264Encoder>) {
+  if (registered.length === 0) return noEncoders
+  const fs = yield* FileSystem.FileSystem
+  const path = yield* Path.Path
+  const directory = yield* fs.makeTempDirectoryScoped({ prefix: "corte-doctor-" })
+  const video = { width: 320, height: 180, fps: 30, durationInFrames: 1 }
+  const rgba = new Uint8Array(video.width * video.height * 4)
+  return yield* Effect.filter(registered, (encoder) =>
+    Movie.write({ video, output: path.join(directory, `${encoder}.mp4`), encoder, frames: Stream.make(rgba) }).pipe(
+      Effect.as(true),
+      Effect.timeout("5 seconds"),
+      Effect.orElseSucceed(() => false),
+    ),
+  )
+}, Effect.scoped)
+
 /** Every check, run at once. */
 export const checks = Effect.gen(function* () {
   const platform = yield* nativePlatform
@@ -75,21 +98,22 @@ export const checks = Effect.gen(function* () {
       install({ mac: "brew install ffmpeg", linux: "apt install ffmpeg", windows: "winget install Gyan.FFmpeg" }),
     )
     const version = yield* versionOf("ffmpeg", ["-version"])
-    if (Option.isNone(version)) return ready(false, "not found")
+    if (Option.isNone(version)) return { check: ready(false, "not found"), mp4Encoders: noEncoders }
     const encoders = yield* spawner
       .string(ChildProcess.make("ffmpeg", ["-hide_banner", "-encoders"], { stdin: "ignore", stderr: "ignore" }))
       .pipe(Effect.orElseSucceed(() => ""))
-    const h264 = / libx264 /.test(encoders)
-    const available = [
-      ...(h264 ? ["libx264"] : []),
-      ...(/ h264_nvenc /.test(encoders) ? ["h264_nvenc"] : []),
-      ...(/ h264_videotoolbox /.test(encoders) ? ["h264_videotoolbox"] : []),
-    ]
+    const names = new Set(encoders.split("\n").map((line) => line.trimStart().split(/\s+/, 3)[1]))
+    const registered = Movie.H264Encoder.literals.filter((encoder) => names.has(encoder))
+    const mp4Encoders = yield* usableEncoders(registered).pipe(Effect.orElseSucceed(() => noEncoders))
+    const unavailable = registered.filter((encoder) => !mp4Encoders.includes(encoder))
     const number = version.value.replace(/^ffmpeg version /, "").split(" ")[0] ?? version.value
-    return ready(
-      h264,
-      `${number}${available.length > 0 ? `, with ${available.join(", ")}` : ", without libx264: MP4 needs it"}`,
-    )
+    const detail = [
+      number,
+      mp4Encoders.length > 0 ? `MP4 encoders: ${mp4Encoders.join(", ")}` : "no usable H.264 encoder for MP4",
+      ...(mp4Encoders[0] !== undefined && !mp4Encoders.includes("libx264") ? [`use --encoder ${mp4Encoders[0]}`] : []),
+      ...(unavailable.length === 0 ? [] : [`listed but failed to encode: ${unavailable.join(", ")}`]),
+    ].join(" · ")
+    return { check: ready(mp4Encoders.length > 0, detail), mp4Encoders }
   })
   const gpu = Effect.gen(function* () {
     const ready = check(
@@ -242,18 +266,19 @@ export const checks = Effect.gen(function* () {
       ),
     )
   })
-  const found = yield* Effect.all([ffmpeg, gpu, skia, voices, hearing, readers, openai, gemini, chatgpt, blender, uv], {
-    concurrency: "unbounded",
-  })
-  const list: ReadonlyArray<Check> = found.flat()
-  return { platform, checks: list }
+  const [ffmpegFound, ...others] = yield* Effect.all(
+    [ffmpeg, gpu, skia, voices, hearing, readers, openai, gemini, chatgpt, blender, uv],
+    { concurrency: "unbounded" },
+  )
+  const list: ReadonlyArray<Check> = [ffmpegFound.check, ...others.flat()]
+  return { platform, checks: list, mp4Encoders: ffmpegFound.mp4Encoders }
 })
 
 export const doctor = Command.make(
   "doctor",
   {},
   Effect.fn("CLI.doctor")(function* () {
-    const { platform, checks: list } = yield* Monitor.spinning("looking at this machine", checks)
+    const { platform, checks: list, mp4Encoders } = yield* Monitor.spinning("looking at this machine", checks)
     const generators = list
       .filter((item) => item.ok && item.id.startsWith("generate:"))
       .map((item) => item.id.slice("generate:".length))
@@ -263,6 +288,7 @@ export const doctor = Command.make(
       // Every frame is drawn with Skia; a movie is encoded with FFmpeg.
       draw: ready("skia"),
       render: ready("skia") && ready("ffmpeg"),
+      mp4Encoders,
       threeD: ready("gpu"),
       generate: generators,
       voices: list

@@ -636,6 +636,9 @@ it.effect("measures real glyph advances for extended Latin and Cyrillic mapped b
     // An explicit character list still restricts what parse measures.
     const subset = yield* Metrics.parse(bytes, "Inter", ["a", "b"])
     expect(Object.keys(subset.advances).sort()).toEqual(["a", "b"])
+    // Measuring the rest of the map preserves the fallback of the original sample.
+    const latin = yield* Metrics.parse(bytes, "Inter", Metrics.defaultCharacters)
+    expect(metrics.fallback).toBe(latin.fallback)
   }).pipe(Effect.provide(services)),
 )
 

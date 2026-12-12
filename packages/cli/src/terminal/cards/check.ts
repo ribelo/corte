@@ -10,8 +10,12 @@ export const check = <M>(h: Tui.H<M>, facts: Check, width: number) => {
   const all = facts.sections.flatMap(({ findings }) => findings)
   const errors = all.filter(({ severity }) => severity === "error").length
   const warnings = all.length - errors
+  const scope =
+    facts.startFrame === undefined
+      ? `${facts.frames} frames`
+      : `${facts.scene === undefined ? "" : `${facts.scene} · `}frames ${facts.startFrame}–${facts.startFrame + facts.frames - 1} (${facts.frames})`
   return [
-    header(h, width, "check", facts.file, `${facts.frames} frames · ${facts.fps} fps`),
+    header(h, width, "check", facts.file, `${scope} · ${facts.fps} fps`),
     Tui.blank(h),
     errors === 0
       ? Tui.line(h).children(

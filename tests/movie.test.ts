@@ -23,6 +23,18 @@ const probe = Schema.fromJsonString(
   }),
 )
 
+it.effect("rejects an explicit H.264 encoder for a non-MP4 output before reading frames", () =>
+  Effect.gen(function* () {
+    const error = yield* Effect.flip(
+      Movie.write({ video, output: "video.MOV", encoder: "libx264", frames: Stream.die("unexpected frame read") }),
+    )
+    expect(error).toMatchObject({
+      _tag: "EncoderError",
+      reason: { _tag: "EncoderRequiresMp4Error", encoder: "libx264", output: "video.MOV" },
+    })
+  }).pipe(Effect.provide(services)),
+)
+
 it.live("writes a complete H.264 MP4 from a stream of RGBA frames", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
@@ -165,19 +177,47 @@ it.live("cancels FFmpeg and discards the movie it staged on interruption", () =>
   }).pipe(Effect.provide(services)),
 )
 
-it.live("encodes MP4 with h264_nvenc and BT.709 color accuracy when NVENC is available", () =>
+const hardwareEncoders = Movie.H264Encoder.literals.filter((encoder) => encoder !== "libx264")
+
+it.live.each(hardwareEncoders)("encodes MP4 with %s and BT.709 color accuracy on compatible hardware", (encoder) =>
   Effect.gen(function* () {
     const processes = yield* ChildProcessSpawner.ChildProcessSpawner
-    const encoders = yield* processes
-      .string(ChildProcess.make("ffmpeg", ["-hide_banner", "-encoders"], { stdin: "ignore", stderr: "ignore" }))
-      .pipe(Effect.orElseSucceed(() => ""))
+    // A compiled encoder may lack a usable device or driver. Try FFmpeg directly so a regression
+    // in Movie.write's own flags still fails the test on supported hardware.
+    const available = yield* processes
+      .exitCode(
+        ChildProcess.make(
+          "ffmpeg",
+          [
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=320x180:rate=30",
+            "-frames:v",
+            "1",
+            "-c:v",
+            encoder,
+            "-b:v",
+            "300k",
+            "-f",
+            "null",
+            "-",
+          ],
+          { stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+        ),
+      )
+      .pipe(
+        Effect.map((code) => code === 0),
+        Effect.timeout("5 seconds"),
+        Effect.orElseSucceed(() => false),
+      )
+    if (!available) return
     const fs = yield* FileSystem.FileSystem
-    const hasGpu = yield* fs.exists("/dev/nvidiactl").pipe(Effect.orElseSucceed(() => false))
-    if (!/ h264_nvenc /.test(encoders) || !hasGpu) return
 
     const path = yield* Path.Path
     const directory = yield* fs.makeTempDirectoryScoped()
-    const output = path.join(directory, "nvenc.mp4")
+    const output = path.join(directory, `${encoder}.mp4`)
     // NVENC requires frame dimensions above hardware minimum (e.g. 145x49); use 320x180.
     const nvVideo = { width: 320, height: 180, fps: 30, durationInFrames: 6 }
     const frame = new Uint8Array(nvVideo.width * nvVideo.height * 4)
@@ -187,7 +227,7 @@ it.live("encodes MP4 with h264_nvenc and BT.709 color accuracy when NVENC is ava
     yield* Movie.write({
       video: nvVideo,
       output,
-      encoder: "h264_nvenc",
+      encoder,
       frames: Stream.fromIterable(Array.from({ length: nvVideo.durationInFrames }, () => frame)),
     })
 

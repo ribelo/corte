@@ -10,6 +10,8 @@ import * as Moment from "@corte/core/Moment"
 import * as FilmSound from "@corte/core/internal/film-sound"
 import * as Nests from "@corte/core/internal/nests"
 import type * as Film from "@corte/core/Film"
+import type * as Movie from "@corte/core/Movie"
+import * as MovieInternal from "@corte/core/internal/movie"
 import * as Clips from "@corte/core/internal/footage-clip"
 import type * as Scene from "@corte/core/Scene"
 import * as Scenes from "@corte/core/internal/scenes"
@@ -153,8 +155,12 @@ export interface FootageFinding {
 
 /** What `corte check` found. */
 export interface Report {
-  /** How many frames it checked: all of them. */
+  /** How many frames it checked: all of them, or the selected scene or range. */
   readonly frames: number
+  /** First composition frame checked, when checking a scene or range. */
+  readonly startFrame?: number
+  /** Composition frame past the last one checked, when checking a scene or range. */
+  readonly endFrame?: number
   readonly undeclared: ReadonlyArray<Undeclared>
   readonly broken: ReadonlyArray<Broken>
   readonly picture: ReadonlyArray<Finding>
@@ -202,6 +208,10 @@ export const SafeAreaText = Schema.String.check(
 
 /** How `corte check` looks at the picture. */
 export interface Options {
+  /** Only this scene, by the name `Film.shot` gave it. */
+  readonly scene?: string | undefined
+  /** Only these frames: of the composition, or of `scene` when one is named. */
+  readonly span?: Movie.Span | undefined
   /**
    * What's kept clear at the edges, as a platform's interface needs: one share of the frame's width
    * and height for every edge, or a share for each.
@@ -768,12 +778,85 @@ const unnestedAt = <E>(
       )
 }
 
+/** A half-open time window in flicks. */
+interface FlickWindow {
+  readonly from: number
+  readonly to: number
+}
+
+/** A half-open frame span `[startFrame, endFrame)`. */
+interface FrameSpan {
+  readonly startFrame: number
+  readonly endFrame: number
+}
+
+/**
+ * The nests placed over `[startFrame, endFrame)`, mapped to the local flick windows of each nest
+ * played during that span, including nests placed inside other nests.
+ */
+const activeNests = (
+  prepared: Composition.Prepared<unknown>,
+  startFrame: number,
+  endFrame: number,
+): ReadonlyMap<string, ReadonlyArray<FlickWindow>> => {
+  const layout = prepared.layout
+  if (layout === undefined) return new Map()
+  const { fps } = prepared.video
+  const found = new Map<string, Array<FlickWindow>>()
+  const walk = (timing: Film.Timing, from: number, to: number, depth: number) => {
+    if (depth >= Nests.maxNesting) return
+    for (const placed of timing.nests) {
+      const window = Nests.heardWindow(placed, from, to, timing.end)
+      if (window === undefined) continue
+      const windows = found.get(placed.nest)
+      if (windows === undefined) found.set(placed.nest, [window])
+      else windows.push(window)
+      const inner = layout.nests.get(placed.nest)
+      if (inner !== undefined) walk(inner.timing, window.from, window.to, depth + 1)
+    }
+  }
+  walk(layout.timing, Moment.fromFrameUnsafe(startFrame, fps).flicks, Moment.fromFrameUnsafe(endFrame, fps).flicks, 0)
+  return found
+}
+
+/** Merges flick windows into sorted, non-overlapping frame spans clamped to `[0, durationInFrames)`. */
+const frameSpans = (
+  windows: ReadonlyArray<FlickWindow>,
+  fps: Moment.FrameRate,
+  durationInFrames: number,
+): ReadonlyArray<FrameSpan> => {
+  const epsilon = 1e-9 * fps
+  const spans = windows
+    .flatMap(({ from, to }): ReadonlyArray<FrameSpan> => {
+      const startFrame = Math.max(0, Math.floor((from / Moment.flicksPerSecond) * fps + epsilon))
+      const endFrame = Math.min(durationInFrames, Math.ceil((to / Moment.flicksPerSecond) * fps - epsilon))
+      return endFrame > startFrame ? [{ startFrame, endFrame }] : []
+    })
+    .sort((a, b) => a.startFrame - b.startFrame || a.endFrame - b.endFrame)
+  const merged: Array<FrameSpan> = []
+  for (const span of spans) {
+    const last = merged.at(-1)
+    if (last !== undefined && span.startFrame <= last.endFrame) {
+      merged[merged.length - 1] = { startFrame: last.startFrame, endFrame: Math.max(last.endFrame, span.endFrame) }
+    } else {
+      merged.push(span)
+    }
+  }
+  return merged
+}
+
 /** The footage of a nest, watched over its own frames, in its own time: one that fails to build is skipped, as the film's check names it. */
-const nestFootage = Effect.fnUntraced(function* <E>(prepared: Composition.Prepared<E>, name: string) {
+const nestFootage = Effect.fnUntraced(function* <E>(
+  prepared: Composition.Prepared<E>,
+  name: string,
+  spans: ReadonlyArray<FrameSpan> = [{ startFrame: 0, endFrame: prepared.video.durationInFrames }],
+) {
   const footage = watchFootage(prepared, name)
-  for (let frame = 0; frame < prepared.video.durationInFrames; frame++) {
-    const built = yield* Effect.exit(prepared.sceneAt(Composition.FrameIndex.make(frame)))
-    if (Exit.isSuccess(built)) footage.frame(frame, built.value.root, yield* unnestedAt(prepared, footage, frame))
+  for (const { startFrame, endFrame } of spans) {
+    for (let frame = startFrame; frame < endFrame; frame++) {
+      const built = yield* Effect.exit(prepared.sceneAt(Composition.FrameIndex.make(frame)))
+      if (Exit.isSuccess(built)) footage.frame(frame, built.value.root, yield* unnestedAt(prepared, footage, frame))
+    }
   }
   return footage.findings()
 })
@@ -788,18 +871,12 @@ const declare = {
   filter: (key: string) => `Filter "${key}" isn't declared: add the filter it names to assets.sources`,
 } as const
 
-// Every picture as an empty link: writing the SVG needs no decoded frame. SVG images are drawn, as
-// they would be.
-const placeholders = (assets: Composition.Prepared<unknown>["assets"]): Svg.Hrefs => ({
-  image: (id) => {
-    const image = assets.images.get(id)
-    return image?.type === "image/svg+xml" ? Svg.inline(image, () => "") : ""
-  },
-  video: () => "",
-})
-
 /** Builds the Scene IR of each of a prepared composition's frames, and says what isn't declared and what doesn't fit. */
 export const check = Effect.fnUntraced(function* <E>(prepared: Composition.Prepared<E>, options: Options = {}) {
+  const selected = yield* MovieInternal.select(prepared, { scene: options.scene, span: options.span })
+  const startFrame = selected?.startFrame ?? Composition.FrameIndex.make(0)
+  const durationInFrames = selected?.durationInFrames ?? prepared.video.durationInFrames
+  const endFrame = startFrame + durationInFrames
   const { assets } = prepared
   const declared = {
     font: new Set(Object.keys(assets.fonts.families)),
@@ -848,8 +925,8 @@ export const check = Effect.fnUntraced(function* <E>(prepared: Composition.Prepa
   // say, to tell text that holds still from text that moves.
   let before: Before = { at: new Map(), saying: new Map() }
   const checked = options.checked ?? (() => Effect.void)
-  for (let frame = 0; frame < prepared.video.durationInFrames; frame++) {
-    yield* checked(frame)
+  for (let frame = startFrame; frame < endFrame; frame++) {
+    yield* checked(frame - startFrame)
     const built = yield* Effect.exit(prepared.sceneAt(Composition.FrameIndex.make(frame)))
     if (Exit.isFailure(built)) {
       const { code, message } = problemOf(Cause.squash(built.cause))
@@ -860,19 +937,13 @@ export const check = Effect.fnUntraced(function* <E>(prepared: Composition.Prepa
     }
     // The picture, as the renderer lays it out: what can't be laid out is found below, node by node.
     const layout = Layout.lay(built.value, assets.fonts, sizes)
-    // Written as a render writes it, without the pictures: text it couldn't set, once for each node.
+    // A render can need a font before its text has measurable ink, for instance in a clipped mask.
     const stopped =
       layout.errors.length > 0
         ? undefined
-        : yield* Svg.write({
-            scene: layout.frame,
-            fonts: assets.fonts,
-            hrefs: placeholders(assets),
-            filters: assets.filters,
-          }).pipe(
-            Effect.as(undefined),
+        : yield* Svg.checkTextWithoutFont({ scene: layout.frame, fonts: assets.fonts, filters: assets.filters }).pipe(
             Effect.catchTag("TextWithoutFontError", (error) => Effect.succeed(error)),
-            // What else stops writing it, a name it doesn't declare, is found below.
+            // An undeclared name is found below.
             Effect.orElseSucceed(() => undefined),
           )
     const laid = Svg.layout(built.value, assets.fonts, sizes)
@@ -921,7 +992,7 @@ export const check = Effect.fnUntraced(function* <E>(prepared: Composition.Prepa
       }
       if (seen === undefined) {
         // Text that held still from the frame before, and was found so there too, in the same shot.
-        const since = sinceBefore && frame > 0 && shotAt(frame - 1) === shot ? frame - 1 : frame
+        const since = sinceBefore && frame > startFrame && shotAt(frame - 1) === shot ? frame - 1 : frame
         picture.set(id, {
           ...found,
           ...(shot === undefined ? {} : { shot }),
@@ -960,15 +1031,26 @@ export const check = Effect.fnUntraced(function* <E>(prepared: Composition.Prepa
       }
     }
   }
-  yield* checked(prepared.video.durationInFrames)
+  yield* checked(durationInFrames)
+  const active = selected === undefined ? undefined : activeNests(prepared, startFrame, endFrame)
+  const nests =
+    active === undefined
+      ? Scenes.nestsOf(prepared).map(([name, nest]) => ({ name, nest, spans: undefined }))
+      : Scenes.nestsOf(prepared).flatMap(([name, nest]) => {
+          const windows = active.get(name)
+          if (windows === undefined) return []
+          const spans = frameSpans(windows, nest.video.fps, nest.video.durationInFrames)
+          return spans.length === 0 ? [] : [{ name, nest, spans }]
+        })
   const report: Report = {
-    frames: prepared.video.durationInFrames,
+    frames: durationInFrames,
+    ...(selected === undefined ? {} : { startFrame, endFrame }),
     undeclared: [...undeclared.values()],
     broken: [...broken.values()],
     picture: [...picture.values()].sort((a, b) => a.firstFrame - b.firstFrame),
     footage: [
       ...footage.findings(),
-      ...(yield* Effect.forEach(Scenes.nestsOf(prepared), ([name, nest]) => nestFootage(nest, name))).flat(),
+      ...(yield* Effect.forEach(nests, ({ name, nest, spans }) => nestFootage(nest, name, spans))).flat(),
     ],
   }
   return report

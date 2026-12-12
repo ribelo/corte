@@ -87,7 +87,7 @@ export const Finding = Schema.Struct({
   node: Schema.String,
   /** What's likely not meant, and what to change. */
   detail: Schema.String,
-  /** For a child that runs past its group, the group's node: what it runs past. */
+  /** For a node whose drawing runs past a laid box, that box's node: its parent group, or itself when its room held it smaller than its content. */
   group: Schema.optionalKey(Schema.String),
 })
 export type Finding = typeof Finding.Type
@@ -982,11 +982,15 @@ const layFrame = (frame: Scene.Frame, fonts: Metrics.Fonts, sizes: Sizes): Laid 
   }
 
   // A child measured by its content along the axes it would fill, as CSS's stretch measures it.
+  // Axes marked here are being measured by content on behalf of a parent that doesn't know its size
+  // yet, so growing grandchildren inside don't collapse to zero while measured.
   const contentOnly = new WeakMap<Scene.Node, Map<string, Scene.Node>>()
-  const byContent = (child: Scene.Node, axes: ReadonlyArray<Axis>): Scene.Node => {
+  const strippedAxes = new WeakMap<Scene.Node, ReadonlySet<Axis>>()
+  const byContent = (child: Scene.Node, axes: ReadonlyArray<Axis>, mark: ReadonlyArray<Axis> = []): Scene.Node => {
     const along = axes.filter((axis) => fills(child, axis))
-    if (along.length === 0) return child
-    const key = along.join(",")
+    const marked = new Set([...along, ...mark])
+    if (marked.size === 0) return child
+    const key = `${along.join(",")}|${[...marked].sort().join(",")}`
     let held = contentOnly.get(child)
     if (held === undefined) contentOnly.set(child, (held = new Map<string, Scene.Node>()))
     const cached = held.get(key)
@@ -998,6 +1002,7 @@ const layFrame = (frame: Scene.Frame, fonts: Metrics.Fonts, sizes: Sizes): Laid 
       ...(along.includes("width") ? { width: unsized } : {}),
       ...(along.includes("height") ? { height: unsized } : {}),
     }
+    strippedAxes.set(made, marked)
     held.set(key, made)
     const placed = placedAlong.get(child)
     if (placed !== undefined) placedAlong.set(made, placed)
@@ -1392,31 +1397,50 @@ const layFrame = (frame: Scene.Frame, fonts: Metrics.Fonts, sizes: Sizes): Laid 
       const grows = (child: Scene.Node) => child.grow !== undefined || fills(child, main)
       const weight = (child: Scene.Node) => child.grow ?? (fills(child, main) ? 1 : 0)
       const unbounded = innerMain === undefined
-      for (const { child, index } of all.filter(({ child }) => grows(child) && unbounded)) {
-        fail(
-          childAt(child, index),
-          "GrowWithoutRoom",
-          `it ${child.grow === undefined ? "fills" : "grows"} along a ${layout.direction} that has no ${main}, so there's nothing to share: give the ${layout.direction} a ${main}, or "fill"`,
-        )
+      const contentMain = unbounded && strippedAxes.get(node)?.has(main) === true
+      if (!contentMain) {
+        for (const { child, index } of all.filter(({ child }) => grows(child) && unbounded)) {
+          fail(
+            childAt(child, index),
+            "GrowWithoutRoom",
+            `it ${child.grow === undefined ? "fills" : "grows"} along a ${layout.direction} that has no ${main}, so there's nothing to share: give the ${layout.direction} a ${main}, or "fill"`,
+          )
+        }
       }
       const flexes = (child: Scene.Node) => grows(child) && !unbounded
       const sizedAlong = (child: Scene.Node) => typeof child[main] === "number" || percent(child[main]) !== undefined
       const fillsAcross = (child: Scene.Node) => fills(child, cross)
       const wrapping = layout.direction === "row" && layout.wrap === true
+      const crossKnown = innerCross !== undefined && !wrapping
       const crossAlign = (child: Scene.Node): Point | "baseline" => {
         const mine = row ? alongY(child.align) : alongX(child.align)
         return mine ?? layout.align ?? "start"
+      }
+      // While measuring a child along `main`, keep its final cross size when the cross axis is
+      // already known, so a filling row inside a column measures at its real width instead of
+      // collapsing its growing children.
+      const measureAcross = (child: Scene.Node, stripMain: boolean) => {
+        const known = fillsAcross(child) && crossKnown
+        const strip: ReadonlyArray<Axis> = stripMain ? (known ? [main] : [cross, main]) : known ? [] : [cross]
+        const mark: ReadonlyArray<Axis> = stripMain ? [main] : []
+        return {
+          measured: strip.length === 0 && mark.length === 0 ? child : byContent(child, strip, mark),
+          across: known ? innerCross : maxCross,
+          tightCross: known,
+        }
       }
 
       // 1. What each takes along by its content. What grows is measured too where lines wrap, to
       //    know where they break, as Yoga and Compose's FlowRow do.
       const natural = new Map<number, Sized>()
       for (const { child, index } of all.filter(({ child }) => !flexes(child) || wrapping)) {
-        const stuck = grows(child) && unbounded
-        const measured = byContent(child, flexes(child) ? [cross, main] : [cross])
+        const stuck = grows(child) && unbounded && !contentMain
+        const { measured, across, tightCross } = measureAcross(child, flexes(child) || (grows(child) && contentMain))
         natural.set(
           index,
-          measure(() => lay(measured, flowRoom(stuck ? 0 : undefined, stuck, maxCross, false), childAt(child, index))),
+          measure(() =>
+            lay(measured, flowRoom(stuck ? 0 : undefined, stuck, across, tightCross), childAt(child, index)),
+          ),
         )
       }
       // What measures nothing either way, text at no size, takes no gap, as SwiftUI's empty views:
@@ -1467,13 +1491,13 @@ const layFrame = (frame: Scene.Frame, fonts: Metrics.Fonts, sizes: Sizes): Laid 
         }
         let autoSum = 0
         // One that grows where there's nothing to share was reported: it gets nothing.
-        for (const { index } of auto.filter(({ child }) => grows(child))) {
+        for (const { index } of auto.filter(({ child }) => grows(child) && !contentMain)) {
           along.set(index, { size: 0, tight: true, capped: false })
         }
         // Beside what grows, one that doesn't gets at most an even share, as SwiftUI's stacks offer
         // their least flexible children first. One that can't shrink to its share, text at its
         // smallest size, keeps what it takes, and the rest share what that leaves.
-        let pending = auto.filter(({ child }) => !grows(child))
+        let pending = auto.filter(({ child }) => !grows(child) || contentMain)
         let room = bounded === undefined ? undefined : Math.max(0, bounded - gaps - fixedSum)
         const growing = sum(flexing.map(({ child }) => weight(child)))
         while (pending.length > 0) {
@@ -1489,10 +1513,9 @@ const layFrame = (frame: Scene.Frame, fonts: Metrics.Fonts, sizes: Sizes): Laid 
             const want = sizeMain(natural.get(index) ?? nothing)
             if (want <= level) return { index, size: want, capped: false }
             // Capped, it wraps to its cap and may take less: what grows beside it gets the rest.
+            const { measured, across, tightCross } = measureAcross(child, grows(child) && contentMain)
             const taken = sizeMain(
-              measure(() =>
-                lay(byContent(child, [cross]), flowRoom(level, false, maxCross, false), childAt(child, index)),
-              ),
+              measure(() => lay(measured, flowRoom(level, false, across, tightCross), childAt(child, index))),
             )
             return { index, size: taken, capped: true }
           })
@@ -1546,16 +1569,24 @@ const layFrame = (frame: Scene.Frame, fonts: Metrics.Fonts, sizes: Sizes): Laid 
         // What grows takes its share, whatever size it says along, as Flutter's `Expanded` does.
         return lay(child, flexes(child) ? { ...room, shared: main } : room, childAt(child, index))
       }
-      const crossKnown = innerCross !== undefined && !wrapping
       const laid = new Map<number, Sized>()
       for (const { child, index } of all) {
+        const stripMain = grows(child) && contentMain
+        const target = stripMain ? byContent(child, [main], [main]) : child
         laid.set(
           index,
           fillsAcross(child) && crossKnown
-            ? layAt(index, child, innerCross, true)
+            ? layAt(index, target, innerCross, true)
             : fillsAcross(child)
-              ? measure(() => layAt(index, byContent(child, [cross]), maxCross, false))
-              : layAt(index, child, maxCross, false),
+              ? measure(() =>
+                  layAt(
+                    index,
+                    byContent(child, stripMain ? [cross, main] : [cross], stripMain ? [main] : []),
+                    maxCross,
+                    false,
+                  ),
+                )
+              : layAt(index, target, maxCross, false),
         )
       }
       // By baseline, a line reaches from its highest ascent to its lowest descent, as Flutter's rows do.
@@ -1581,7 +1612,8 @@ const layFrame = (frame: Scene.Frame, fonts: Metrics.Fonts, sizes: Sizes): Laid 
         if (extra > 1e-6) lineCross.forEach((size, n) => (lineCross[n] = size + extra / lines.length))
       }
       for (const { child, index } of all.filter(({ child }) => fillsAcross(child) && !crossKnown)) {
-        laid.set(index, layAt(index, child, lineCross[lineOf.get(index) ?? 0] ?? 0, true))
+        const target = grows(child) && contentMain ? byContent(child, [main], [main]) : child
+        laid.set(index, layAt(index, target, lineCross[lineOf.get(index) ?? 0] ?? 0, true))
       }
 
       // 4. Place, line by line.
@@ -1642,17 +1674,17 @@ const layFrame = (frame: Scene.Frame, fonts: Metrics.Fonts, sizes: Sizes): Laid 
     // What its content takes is held to its room, as Flutter's and Compose's are: more is overflow.
     const width = ownW ?? Math.min(inW + padX, room.width ?? Number.POSITIVE_INFINITY)
     const height = ownH ?? Math.min(inH + padY, room.height ?? Number.POSITIVE_INFINITY)
-    // Held by its room to less than what it holds takes, it runs past its own group: the room it
-    // was given is what doesn't fit, so it's what's said, where its group can see it.
+    // Held by its room to less than what it holds takes, its content runs past its own laid box:
+    // check it against its own box, not its parent's, so a squeezed sibling is reported even when it
+    // stays inside its parent.
     const heldW = ownW === undefined && inW + padX > width + 0.5
     const heldH = ownH === undefined && inH + padY > height + 0.5
     if (heldW || heldH) {
-      const parent = here.node.replace(/[.~:]\d+$/, "")
       warn(
         here,
         "overflow",
         `what it holds takes ${round(inW + padX)} by ${round(inH + padY)}, more than the ${round(width)} by ${round(height)} its group gives it: give it more room, or hold less`,
-        parent === here.node ? undefined : { at: here.at, node: parent },
+        here,
       )
     }
     // A group with a size of its own, or held to its most, says what it places runs past it.

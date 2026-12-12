@@ -690,3 +690,102 @@ it.effect("lays what Video.sized draws out at its size, though it's sized again 
     expect([width("fill"), width("read")]).toEqual([20, 20])
   }).pipe(Effect.provide(services)),
 )
+
+it.effect("grows a label along its row without squeezing the other children of its column", () =>
+  Effect.gen(function* () {
+    const { loaded } = yield* skia()
+    const build = (grow: boolean, columnWidth?: "fill") => {
+      const items = Array.from({ length: 10 }, (_, k) =>
+        Scene.Group({
+          layout: { direction: "column", gap: 2 },
+          children: [
+            Scene.Text({ fontSize: 30, fill: "#FFFFFF", text: `item ${k + 1}` }),
+            Scene.Text({ fontSize: 24, fill: "#9A9A9A", text: `what item ${k + 1} does` }),
+          ],
+        }),
+      )
+      const list = Scene.Group({ layout: { direction: "column", gap: 12 }, children: items })
+      const note = Scene.Text({
+        fontSize: 30,
+        fill: "#FF6B5B",
+        text: "a note in a row, its label set to grow",
+        ...(grow ? { grow: 1 } : {}),
+      })
+      const noteRow = Scene.Group({
+        width: "fill",
+        layout: { direction: "row", gap: 14 },
+        children: [Scene.Text({ fontSize: 30, fill: "#FF6B5B", text: "!" }), note],
+      })
+      const outer = Scene.Group({
+        ...(columnWidth === undefined ? {} : { width: columnWidth }),
+        layout: { direction: "column", gap: 30 },
+        children: [list, noteRow],
+      })
+      const frame = Scene.Frame({
+        width: 1920,
+        height: 1080,
+        root: Scene.Group({
+          width: "fill",
+          height: "fill",
+          layout: { direction: "overlap", padding: { x: 96, y: 100 } },
+          children: [outer],
+        }),
+      })
+      const laid = Layout.lay(frame, loaded.fonts, new Map())
+      const [first] = items
+      if (first === undefined) throw new Error("expected first item")
+      return { laid, outer, list, first, noteRow, note }
+    }
+
+    // With a column filling the frame's width, grow gives the exact same heights as without it.
+    const plain = build(false, "fill")
+    const grown = build(true, "fill")
+    expect(grown.laid.errors).toEqual([])
+    expect(grown.laid.findings).toEqual([])
+    expect(grown.laid.boxes.get(grown.outer)?.height).toBeCloseTo(plain.laid.boxes.get(plain.outer)?.height ?? 0, 5)
+    expect(grown.laid.boxes.get(grown.list)?.height).toBeCloseTo(plain.laid.boxes.get(plain.list)?.height ?? 0, 5)
+    expect(grown.laid.boxes.get(grown.first)?.height).toBeCloseTo(plain.laid.boxes.get(plain.first)?.height ?? 0, 5)
+    expect(grown.laid.boxes.get(grown.noteRow)?.height).toBeCloseTo(plain.laid.boxes.get(plain.noteRow)?.height ?? 0, 5)
+    expect(grown.laid.boxes.get(grown.note)?.width).toBeGreaterThan(plain.laid.boxes.get(plain.note)?.width ?? 0)
+
+    // Without a width on the outer column either, the filling row still doesn't collapse its growing label.
+    const unsized = build(true)
+    expect(unsized.laid.errors).toEqual([])
+    expect(unsized.laid.findings).toEqual([])
+    expect(unsized.laid.boxes.get(unsized.outer)?.height).toBeCloseTo(plain.laid.boxes.get(plain.outer)?.height ?? 0, 5)
+    expect(unsized.laid.boxes.get(unsized.first)?.height).toBeCloseTo(plain.laid.boxes.get(plain.first)?.height ?? 0, 5)
+
+    // A filling row with a growing shape inside an unsized column still lays out without errors.
+    const bar = rect({ grow: 1, height: 20 })
+    const shaped = yield* laidOut(
+      Scene.Group({
+        layout: { direction: "column", gap: 10 },
+        children: [
+          rect({ width: 300, height: 40 }),
+          Scene.Group({
+            width: "fill",
+            layout: { direction: "row", gap: 10 },
+            children: [rect({ width: 40, height: 20 }), bar],
+          }),
+        ],
+      }),
+    )
+    expect(shaped.problems).toEqual([])
+    expect(shaped.box(bar)?.width).toBe(250)
+
+    // A row with no width of its own still fails GrowWithoutRoom when a child grows.
+    const broken = yield* laidOut(
+      Scene.Group({
+        width: "fill",
+        layout: { direction: "column" },
+        children: [
+          Scene.Group({
+            layout: { direction: "row" },
+            children: [Scene.Text({ grow: 1, fontSize: 20, fill: "#FFFFFF", text: "no width" })],
+          }),
+        ],
+      }),
+    )
+    expect(broken.problems).toEqual([["GrowWithoutRoom", "r.0.0.0"]])
+  }).pipe(Effect.provide(services)),
+)

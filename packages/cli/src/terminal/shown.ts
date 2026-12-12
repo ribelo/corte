@@ -226,6 +226,8 @@ export type Listen = typeof Listen.Type
 export const Check = Schema.TaggedStruct("Check", {
   file: Schema.String,
   frames: Schema.Int,
+  startFrame: Schema.optional(Schema.Int),
+  scene: Schema.optional(Schema.String),
   fps: Schema.Finite,
   sections: Schema.Array(
     Schema.Struct({

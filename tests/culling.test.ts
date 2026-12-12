@@ -202,12 +202,11 @@ describe("Culling", () => {
     }).pipe(Effect.provide(services)),
   )
 
-  it.effect("draws text whose characters its font's table doesn't measure, however wide they are", () =>
+  it.effect("draws wide text outside the Latin sample when its ink reaches into the frame", () =>
     Effect.gen(function* () {
       const michroma = new URL("../examples/cuadro/assets/fonts/Michroma-Regular.ttf", import.meta.url)
       const { look } = yield* skia({ fonts: [Assets.font("Michroma", michroma)] })
-      // Œ is 1.72 em wide in Michroma, measured at its table's average, 0.77: the last of four set
-      // 80 px before the frame reaches into it.
+      // Œ is 1.72 em wide in Michroma: the last of four set 80 px before the frame reaches into it.
       const wide = Scene.Text({
         at: { x: -80, y: 40 },
         anchor: { y: "baseline" },
@@ -216,6 +215,42 @@ describe("Culling", () => {
         text: "ŒŒŒŒ",
       })
       expect(lit((yield* look(frame(wide))).pixels)).toBeGreaterThan(0)
+    }).pipe(Effect.provide(services)),
+  )
+
+  it.effect("draws extended text whose shaping makes it reach past its measured widths", () =>
+    Effect.gen(function* () {
+      const { look } = yield* skia()
+      // Inter spaces repeated ї farther apart than their individual advances predict.
+      const spaced = Scene.Text({
+        at: { x: -84, y: 50 },
+        anchor: { x: "start", y: "baseline" },
+        fontSize: 40,
+        fill: white,
+        text: "їїїїїї",
+      })
+      const drawn = yield* look(frame(spaced))
+      expect(lit(drawn.pixels)).toBeGreaterThan(0)
+      expect(drawn.svg).toContain(spaced.text)
+    }).pipe(Effect.provide(services)),
+  )
+
+  it.effect("leaves room for left overhang when a newly measured glyph has a wide advance", () =>
+    Effect.gen(function* () {
+      const loaded = yield* Assets.load(fonts, { fps: 30, width: viewport.width })
+      const inter = loaded.fonts.families.Inter
+      if (inter === undefined) throw new Error("expected Inter in the loaded fonts")
+      // A wide advance grows the line to the right and leaves the left ink unconstrained.
+      const wide = { ...inter, advances: { ...inter.advances, Œ: 2 } }
+      const metrics = { ...loaded.fonts, families: { ...loaded.fonts.families, Inter: wide } }
+      const scene = frame(Scene.Text({ at: { x: 150, y: 50 }, fontSize: 40, fill: white, text: "Œ" }))
+      const laid = yield* Layout.laidOut(scene, metrics, Layout.sizesOf(loaded))
+      const svg = yield* Svg.render({
+        scene: laid,
+        fonts: metrics,
+        hrefs: { image: () => undefined, video: () => undefined },
+      })
+      expect(svg).toContain(">Œ</text>")
     }).pipe(Effect.provide(services)),
   )
 

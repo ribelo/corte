@@ -81,9 +81,9 @@ const incremental = Flag.Boolean("incremental").pipe(
   Flag.withDefault(false),
 )
 
-const videoEncoder = Flag.Literals("encoder", ["libx264", "h264_nvenc", "h264_videotoolbox"]).pipe(
+const videoEncoder = Flag.Literals("encoder", Movie.H264Encoder.literals).pipe(
   Flag.withDescription("H.264 encoder for MP4 output: libx264 (default), h264_nvenc, or h264_videotoolbox"),
-  Flag.withDefault("libx264"),
+  Flag.optional,
 )
 
 const seconds = (milliseconds: number) => `${(milliseconds / 1000).toFixed(3)}s`
@@ -314,7 +314,7 @@ const inProcesses = Effect.fnUntraced(function* ({
   readonly processes: number
   readonly concurrency: number | undefined
   readonly incremental: boolean
-  readonly videoEncoder: Movie.H264Encoder
+  readonly videoEncoder: Movie.H264Encoder | undefined
   readonly prepared: Composition.Prepared<unknown>
   readonly count: number
   readonly offset: number
@@ -396,7 +396,7 @@ const inProcesses = Effect.fnUntraced(function* ({
                 ...(scene === undefined ? [] : ["--scene", scene]),
                 ...(inputFile === undefined ? [] : ["--input", inputFile]),
                 ...(incremental ? ["--incremental"] : []),
-                ...(videoEncoder === "libx264" ? [] : ["--encoder", videoEncoder]),
+                ...(videoEncoder === undefined ? [] : ["--encoder", videoEncoder]),
               ],
               { stdout: "ignore", env: { [Monitor.partVariable]: "1" }, extendEnv: true },
             ),
@@ -710,8 +710,14 @@ export const render = Command.make(
       loudness,
       processes,
       incremental,
-      videoEncoder,
+      videoEncoder: requestedEncoder,
     }) {
+      const videoEncoder = Option.getOrUndefined(requestedEncoder)
+      if (videoEncoder !== undefined && MovieInternal.formatOf(output) !== "mp4") {
+        return yield* new Movie.EncoderError({
+          reason: new Movie.EncoderRequiresMp4Error({ output, encoder: videoEncoder }),
+        })
+      }
       // The CPU loading corte took, which the render's isn't.
       const cpuBefore = yield* Monitor.cpuTime
       // What preparing and each frame are made of, from the spans corte opens round them.

@@ -1,5 +1,7 @@
+import { fileURLToPath } from "node:url"
 import { describe, expect, it } from "@effect/vitest"
-import { Effect, FileSystem, Schema } from "effect"
+import { Effect, FileSystem, Schema, Stream } from "effect"
+import { ChildProcess, ChildProcessSpawner } from "effect/process"
 import { Assets, Composition, Film, Pixels, Scene, Video } from "corte-video"
 import { assets, inter } from "../examples/hello-video/settings.ts"
 import * as Check from "../packages/cli/src/reading/check.ts"
@@ -953,5 +955,175 @@ describe("corte check", () => {
         ["text_overflow", undefined, 8, 4],
       ])
     }).pipe(Effect.provide(services)),
+  )
+
+  it.effect("merges split frame ranges identically to a single-process check across boundaries", () =>
+    Effect.gen(function* () {
+      const SplitFilm = Video.view({
+        name: "SplitFilm",
+        reads: { time: Video.Time },
+        view: (h) => {
+          const { frame } = h.reads.time
+          // A broken frame right on a boundary candidate (frame 9).
+          if (frame === 9) throw new Error("Boundary snap")
+          // Text that moves on frames 0..4, then holds still off-frame from frame 5..19.
+          const settleX = frame < 5 ? 250 + frame * 6 : 280
+          // Text that holds still off-frame on frames 0..3, moves on 4..10, then holds still again on 11..19.
+          const gapX = frame >= 4 && frame <= 10 ? 260 + frame * 3 : 285
+          // Extra sibling inserted from frame 10 onward shifts the node path of "Shifting" across frame 9 -> 10.
+          const spacer =
+            frame >= 10 ? h.rect.geometry({ at: { x: 0, y: 0 }, width: 4, height: 4 }).style({ fill: "#333333" }) : null
+          return h.group(
+            spacer,
+            h.label
+              .geometry({ at: { x: 280, y: 40 }, anchor: { y: "baseline" } })
+              .style({ fontSize: 14, fill: "#FFFFFF" })
+              .children("Shifting"),
+            h.label
+              .geometry({ at: { x: settleX, y: 80 }, anchor: { y: "baseline" } })
+              .style({ fontSize: 14, fill: "#FFFFFF" })
+              .children("Settles"),
+            h.label
+              .geometry({ at: { x: gapX, y: 120 }, anchor: { y: "baseline" } })
+              .style({ fontSize: 14, fill: "#FFFFFF" })
+              .children("Gap"),
+            h.label
+              .geometry({ at: { x: 4, y: 160 }, anchor: { y: "baseline" } })
+              .style({ fontSize: 12, fill: "#FFFFFF", font: Mono })
+              .children("Safe edge"),
+          )
+        },
+      })
+      const prepared = yield* Composition.prepare(
+        Film.composition({
+          video: { width: 320, height: 180, fps: 10 },
+          assets,
+          timeline: () => Film.shot(SplitFilm, Effect.sleep("2 seconds")),
+        }),
+      )
+      const baseline = yield* Check.check(prepared, { safeArea: 0.05 })
+      const encode = Schema.encodeEffect(Check.PartJson)
+      const decode = Schema.decodeUnknownEffect(Check.PartJson)
+
+      for (const shares of [2, 3, 4, 7]) {
+        const parts = yield* Effect.forEach(
+          Array.from({ length: shares }, (_, index) => ({
+            from: Math.floor((prepared.video.durationInFrames * index) / shares),
+            to: Math.floor((prepared.video.durationInFrames * (index + 1)) / shares),
+          })),
+          ({ from, to }) =>
+            Check.checkRange(prepared, { from, to, safeArea: 0.05 }).pipe(
+              Effect.flatMap(encode),
+              Effect.flatMap(decode),
+            ),
+        )
+        const merged = yield* Check.merge(prepared, parts)
+        expect(merged).toEqual(baseline)
+      }
+    }).pipe(Effect.provide(services)),
+  )
+
+  it.effect("deduplicates hidden fontless text across split frame ranges", () =>
+    Effect.gen(function* () {
+      const Hidden = Video.view({
+        name: "Hidden",
+        view: (h) =>
+          h.group
+            .style({ clip: { x: 0, y: 0, width: 40, height: 40 } })
+            .children(
+              h.mask(h.label.geometry({ at: { x: 1000, y: 20 }, anchor: { y: "baseline" } }).children("Hi")),
+              h.rect.geometry({ at: { x: 0, y: 0 }, width: 40, height: 40 }).style({ fill: "#0000FF" }),
+            ),
+      })
+      const prepared = yield* Composition.prepare(
+        Film.composition({
+          video: { width: 80, height: 40, fps: 10 },
+          timeline: () => Film.shot(Hidden, Effect.sleep("1 second")),
+        }),
+      )
+      const baseline = yield* Check.check(prepared)
+      const first = yield* Check.checkRange(prepared, { from: 0, to: 5 })
+      const second = yield* Check.checkRange(prepared, { from: 5, to: 10 })
+      expect(yield* Check.merge(prepared, [first, second])).toEqual(baseline)
+    }).pipe(withCache, Effect.scoped, Effect.provide(services)),
+  )
+
+  it("picks one process for short films or small machines and scales up for longer films", () => {
+    expect(Check.defaultProcesses(120, 16)).toBe(1)
+    expect(Check.defaultProcesses(599, 16)).toBe(1)
+    expect(Check.defaultProcesses(1500, 2)).toBe(1)
+    expect(Check.defaultProcesses(600, 16)).toBe(3)
+    expect(Check.defaultProcesses(2000, 16)).toBe(8)
+  })
+
+  it.effect(
+    "corte check --processes 4 matches --processes 1 in JSON output and exit code",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+        const cli = fileURLToPath(new URL("../packages/cli/src/cli.ts", import.meta.url))
+        const root = fileURLToPath(new URL("..", import.meta.url))
+        yield* fs.makeDirectory(`${root}/out`, { recursive: true })
+        const dir = yield* fs.makeTempDirectoryScoped({ directory: `${root}/out`, prefix: "corte-check-cli-" })
+        const fontUrl = new URL("./fixtures/JetBrainsMono-Medium.ttf", import.meta.url).href
+        const filmPath = `${dir}/Film.ts`
+        const writeFilm = (failing: boolean) =>
+          fs.writeFileString(
+            filmPath,
+            [
+              'import { Effect } from "effect"',
+              'import { Assets, Composition, Film, Video } from "corte-video"',
+              `const Mono = Assets.font("Mono", new URL(${JSON.stringify(fontUrl)}))`,
+              "const View = Video.view({",
+              '  name: "View",',
+              "  reads: { time: Video.Time },",
+              "  view: (h) => {",
+              "    const { frame } = h.reads.time",
+              "    return h.group(",
+              '      frame >= 10 ? h.rect.geometry({ at: { x: 0, y: 0 }, width: 4, height: 4 }).style({ fill: "#222222" }) : null,',
+              "      h.label",
+              '        .geometry({ at: { x: 180, y: 40 }, anchor: { y: "baseline" } })',
+              '        .style({ fontSize: 16, fill: "#FFFFFF", font: Mono })',
+              '        .children("Clipped edge"),',
+              failing
+                ? '      frame >= 6 && frame < 14 ? h.label.geometry({ at: { x: 10, y: 70 }, anchor: { y: "baseline" }, maxWidth: 20, maxHeight: 16 }).style({ fontSize: 14, minFontSize: 12, fill: "#FFFFFF", font: Mono }).children("Way too long to fit") : null,'
+                : "      null,",
+              "    )",
+              "  },",
+              "})",
+              "export default Film.composition({",
+              "  video: { width: 200, height: 100, fps: 10 },",
+              "  assets: { fonts: [Mono] },",
+              '  timeline: () => Film.shot(View, Effect.sleep("2 seconds")),',
+              "}).pipe(Composition.entry)",
+            ].join("\n"),
+          )
+        const runCheck = Effect.fnUntraced(function* (processes: number) {
+          const child = yield* spawner.spawn(
+            ChildProcess.make(
+              process.execPath,
+              [cli, "check", filmPath, "--safe-area", "0.05", "--processes", String(processes), "--json"],
+              { cwd: dir, stdin: "ignore", stderr: "ignore", extendEnv: true },
+            ),
+          )
+          const out = yield* child.stdout.pipe(Stream.decodeText(), Stream.mkString)
+          const code = Number(yield* child.exitCode)
+          return { code, json: JSON.parse(out.trim()) }
+        }, Effect.scoped)
+
+        yield* writeFilm(false)
+        const pass1 = yield* runCheck(1)
+        const pass4 = yield* runCheck(4)
+        expect(pass1.code).toBe(0)
+        expect(pass4).toEqual(pass1)
+
+        yield* writeFilm(true)
+        const fail1 = yield* runCheck(1)
+        const fail4 = yield* runCheck(4)
+        expect(fail1.code).not.toBe(0)
+        expect(fail4).toEqual(fail1)
+      }).pipe(Effect.scoped, Effect.provide(services)),
+    { timeout: 60_000 },
   )
 })

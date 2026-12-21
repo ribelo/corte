@@ -529,6 +529,29 @@ describe("Footage", () => {
           ),
         )
         expect(silent).toEqual([{ code: "footage_silent", video: "Demo", shot: "held", firstFrame: 15, frames: 45 }])
+        // Split across frame ranges (including right at frame 15 and 30): same footage findings.
+        const splitPrepared = yield* prepare([Demo], () =>
+          Film.shot(
+            Screen,
+            Effect.gen(function* () {
+              const clip = yield* Footage.play(Demo, { to: "2 seconds" })
+              yield* Effect.forkScoped(Effect.andThen(Effect.sleep("0.5 seconds"), clip.stop))
+              yield* Film.until(clip.end)
+              return { clip, title: "held" }
+            }),
+            { key: "held" },
+          ),
+        )
+        const splitBaseline = yield* Check.check(splitPrepared)
+        const splitParts = yield* Effect.forEach(
+          [
+            { from: 0, to: 15 },
+            { from: 15, to: 30 },
+            { from: 30, to: 60 },
+          ],
+          ({ from, to }) => Check.checkRange(splitPrepared, { from, to }),
+        )
+        expect(yield* Check.merge(splitPrepared, splitParts)).toEqual(splitBaseline)
         // Stopped the moment it starts: all of its picture plays on without it.
         const stoppedAtOnce = yield* footageOf(() =>
           Film.shot(

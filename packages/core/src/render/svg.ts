@@ -1238,14 +1238,6 @@ const sightOf = (node: Drawn.Group, inside: Affine, seen: Bounds | undefined, fo
   return { back, region, children, mask: within(clipped) }
 }
 
-/**
- * Where each node of a frame lands once it's laid out and its text is fitted, in the
- * frame's pixels, root first and a group's mask after what it holds, cut by the clips around it:
- * what `corte inspect --json` prints as `layout`. What a fade or a clip hides whole is left out.
- * What a pixels node's textures draw follows the node, in each texture's pixels.
- *
- * @category rendering
- */
 // What a group does to what it holds as it draws it: cuts it to its clip and its mask, then blurs it
 // and casts its shadow, all in its own coordinates, which `inside` maps to the frame's.
 interface Filter {
@@ -1273,8 +1265,14 @@ const spread = (box: Bounds, filters: ReadonlyArray<Filter>): Bounds | undefined
     return through(filtered, inside)
   }, box)
 
-export const layout = (scene: Scene.Frame, fonts: Metrics.Fonts, sizes: Layout.Sizes): ReadonlyArray<Laid> => {
-  const laid = Layout.lay(scene, fonts, sizes)
+/**
+ * Where each node of an already laid-out frame lands, in the frame's pixels, root first and a
+ * group's mask after what it holds, cut by the clips around it. Callers that already ran
+ * `Layout.lay` use this instead of `layout` to avoid laying the frame out a second time.
+ *
+ * @category rendering
+ */
+export const layoutFrom = (laid: Layout.Laid, fonts: Metrics.Fonts): ReadonlyArray<Laid> => {
   const found: Array<Laid> = []
   const shows = new Map<string, Bounds>()
   const holds = new Map<string, Bounds>()
@@ -1464,6 +1462,17 @@ export const layout = (scene: Scene.Frame, fonts: Metrics.Fonts, sizes: Layout.S
       : { ...entry, overflows: within }
   })
 }
+
+/**
+ * Where each node of a frame lands once it's laid out and its text is fitted, in the
+ * frame's pixels, root first and a group's mask after what it holds, cut by the clips around it:
+ * what `corte inspect --json` prints as `layout`. What a fade or a clip hides whole is left out.
+ * What a pixels node's textures draw follows the node, in each texture's pixels.
+ *
+ * @category rendering
+ */
+export const layout = (scene: Scene.Frame, fonts: Metrics.Fonts, sizes: Layout.Sizes): ReadonlyArray<Laid> =>
+  layoutFrom(Layout.lay(scene, fonts, sizes), fonts)
 
 /** Whether `box` runs past `within` by more than half a pixel on a side. */
 const runsPast = (box: Bounds, within: Bounds) =>

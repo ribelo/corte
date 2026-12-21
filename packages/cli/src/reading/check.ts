@@ -15,6 +15,7 @@ import type * as Scene from "@corte/core/Scene"
 import * as Scenes from "@corte/core/internal/scenes"
 import * as Layout from "@corte/core/internal/layout"
 import * as Svg from "@corte/core/internal/svg"
+import * as Findings from "./findings.ts"
 import { problemOf } from "../terminal/report.ts"
 
 // What `corte check` finds without drawing a pixel: it builds every frame's Scene IR, as a render
@@ -210,6 +211,135 @@ export interface Options {
   /** Told how many frames are checked, as each is. */
   readonly checked?: (frames: number) => Effect.Effect<void>
 }
+
+/** Options for checking a contiguous slice `[from, to)` of a film's frames. */
+export interface RangeOptions extends Options {
+  /** First frame in the slice, inclusive (default `0`). */
+  readonly from?: number
+  /** End frame of the slice, exclusive (default `prepared.video.durationInFrames`). */
+  readonly to?: number
+}
+
+/** Set by `corte check --processes` on each worker child, naming its frame range and output file. */
+export const partVariable = "CORTE_CHECK_PART"
+
+const NonNegativeInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
+
+/** Worker configuration passed from `corte check` to each child process via `CORTE_CHECK_PART`. */
+export const PartConfig = Schema.fromJsonString(
+  Schema.Struct({ from: NonNegativeInt, to: NonNegativeInt, output: Schema.String }),
+)
+export type PartConfig = typeof PartConfig.Type
+
+// What starts a worker's progress line on stderr: a record separator no normal message holds.
+const progressMarker = "\u001ecorte-check "
+
+/** A worker's stderr line telling its parent how many frames of its slice it has checked. */
+export const progressLine = (done: number) => `${progressMarker}${done}`
+
+/** Reads a worker's progress line, or `undefined` for any other line. */
+export const readProgress = (line: string): number | undefined => {
+  if (!line.startsWith(progressMarker)) return undefined
+  const value = Number(line.slice(progressMarker.length))
+  return Number.isInteger(value) && value >= 0 ? value : undefined
+}
+
+/**
+ * How many processes `corte check` uses by default for a film of `frames` frames on `cores` cores:
+ * one process for short films or small machines (avoiding subprocess startup overhead), and up to
+ * `Findings.processesFor(cores)` for longer films.
+ */
+export const defaultProcesses = (frames: number, cores: number): number =>
+  frames < 600 || cores < 4 ? 1 : Math.min(Findings.processesFor(cores), Math.max(1, Math.floor(frames / 200)))
+
+const BoxSchema = Schema.Struct({
+  left: Schema.Finite,
+  top: Schema.Finite,
+  right: Schema.Finite,
+  bottom: Schema.Finite,
+})
+
+const UndeclaredSchema = Schema.Struct({
+  kind: Schema.Literals(["font", "image", "video", "source", "filter"]),
+  key: Schema.String,
+  firstFrame: NonNegativeInt,
+  lastFrame: NonNegativeInt,
+  frames: NonNegativeInt,
+  message: Schema.String,
+})
+
+const BrokenSchema = Schema.Struct({
+  firstFrame: NonNegativeInt,
+  frames: NonNegativeInt,
+  code: Schema.String,
+  message: Schema.String,
+})
+
+const FindingSchema = Schema.Struct({
+  code: Schema.Literals([
+    "layout_error",
+    "layout_overflow",
+    "text_cut",
+    "layout_ignored",
+    "aspect_lost",
+    "text_overflow",
+    "text_off_frame",
+    "text_off_safe_area",
+    "text_off_texture",
+    "text_missing_glyphs",
+    "svg_font_missing",
+    "text_without_font",
+  ]),
+  severity: Schema.Literals(["error", "warning"]),
+  node: Schema.String,
+  text: Schema.optionalKey(Schema.String),
+  missing: Schema.optionalKey(Schema.Array(Schema.String)),
+  asset: Schema.optionalKey(Schema.String),
+  shot: Schema.optionalKey(Schema.String),
+  firstFrame: NonNegativeInt,
+  lastFrame: NonNegativeInt,
+  frames: NonNegativeInt,
+  box: BoxSchema,
+  within: Schema.optionalKey(BoxSchema),
+  message: Schema.String,
+})
+
+const FootagePartSchema = Schema.Struct({
+  clips: Schema.Array(
+    Schema.Struct({
+      on: Schema.Array(NonNegativeInt),
+      drawn: NonNegativeInt,
+      placedOn: Schema.Array(NonNegativeInt),
+      past: Schema.Array(NonNegativeInt),
+    }),
+  ),
+  nests: Schema.Array(
+    Schema.Struct({ placement: Schema.String, on: Schema.Array(NonNegativeInt), drawn: NonNegativeInt }),
+  ),
+})
+type FootagePart = typeof FootagePartSchema.Type
+
+const PartSchema = Schema.Struct({
+  from: NonNegativeInt,
+  to: NonNegativeInt,
+  undeclared: Schema.Array(Schema.Struct({ id: Schema.String, entry: UndeclaredSchema })),
+  broken: Schema.Array(Schema.Struct({ id: Schema.String, entry: BrokenSchema })),
+  picture: Schema.Array(
+    Schema.Struct({
+      firstId: Schema.String,
+      lastId: Schema.String,
+      sinceBeforeStart: Schema.Boolean,
+      finding: FindingSchema,
+    }),
+  ),
+  footage: FootagePartSchema,
+})
+
+/** What one worker checked for its frame slice `[from, to)`, merged by `merge`. */
+export type Part = typeof PartSchema.Type
+
+/** JSON encoding of a worker's `Part`. */
+export const PartJson = Schema.fromJsonString(PartSchema)
 
 // How far, and past which edges, a box runs out of another.
 const past = (box: Box, within: Box) =>
@@ -747,10 +877,30 @@ const watchFootage = (prepared: Composition.Prepared<unknown>, nest: string | un
       }
       return found
     })
+  const snapshot = (): FootagePart => ({
+    clips: seen.map(({ on, drawn, placedOn, past }) => ({ on, drawn, placedOn: [...placedOn], past })),
+    nests: [...nests.entries()].map(([placement, { on, drawn }]) => ({ placement, on: [...on], drawn })),
+  })
+  const absorb = (part: FootagePart) => {
+    part.clips.forEach((chunk, index) => {
+      const clip = seen[index]
+      if (clip === undefined) return
+      for (const each of chunk.on) clip.on.push(each)
+      clip.drawn += chunk.drawn
+      for (const each of chunk.placedOn) clip.placedOn.add(each)
+      for (const each of chunk.past) clip.past.push(each)
+    })
+    for (const chunk of part.nests) {
+      const entry = nests.get(chunk.placement)
+      if (entry === undefined) continue
+      for (const each of chunk.on) entry.on.add(each)
+      entry.drawn += chunk.drawn
+    }
+  }
   const findings = (): ReadonlyArray<FootageFinding> => [...clipFindings(), ...nestFindings()]
   /** Whether a frame's picture before nests are drawn into it is needed: only for a cut that plays nests. */
   const playsNests = nests.size > 0
-  return { frame, findings, playsNests }
+  return { frame, snapshot, absorb, findings, playsNests }
 }
 
 /** A frame's picture before the nests it draws are drawn into it, for a cut that plays nests: none when it fails, as the check names it. */
@@ -798,8 +948,27 @@ const placeholders = (assets: Composition.Prepared<unknown>["assets"]): Svg.Href
   video: () => "",
 })
 
-/** Builds the Scene IR of each of a prepared composition's frames, and says what isn't declared and what doesn't fit. */
-export const check = Effect.fnUntraced(function* <E>(prepared: Composition.Prepared<E>, options: Options = {}) {
+// Where the lines of each text sit on one frame, for telling text that holds still from text that moves.
+const beforeOf = (laid: ReadonlyArray<Svg.Laid>): Before => {
+  const at = new Map<string, Placed>()
+  const saying = new Map<string, ReadonlyArray<Placed>>()
+  for (const { node, text } of laid) {
+    if (text?.lines === undefined || text.whole === undefined) continue
+    const where = { lines: text.lines, whole: text.whole }
+    at.set(node, where)
+    saying.set(text.text, [...(saying.get(text.text) ?? []), where])
+  }
+  return { at, saying }
+}
+
+/**
+ * Checks a contiguous slice `[from, to)` of a prepared composition's frames, returning a `Part`
+ * that `merge` combines with other slices into the same `Report` a single-process check produces.
+ */
+export const checkRange = Effect.fnUntraced(function* <E>(
+  prepared: Composition.Prepared<E>,
+  options: RangeOptions = {},
+): Effect.fn.Return<Part> {
   const { assets } = prepared
   const declared = {
     font: new Set(Object.keys(assets.fonts.families)),
@@ -810,8 +979,18 @@ export const check = Effect.fnUntraced(function* <E>(prepared: Composition.Prepa
   }
   const undeclared = new Map<string, { -readonly [K in keyof Undeclared]: Undeclared[K] }>()
   const broken = new Map<string, { -readonly [K in keyof Broken]: Broken[K] }>()
-  const picture = new Map<string, { -readonly [K in keyof Finding]: Finding[K] }>()
-  const { width, height } = prepared.video
+  const picture = new Map<
+    string,
+    {
+      readonly firstId: string
+      lastId: string
+      readonly sinceBeforeStart: boolean
+      readonly finding: { -readonly [K in keyof Finding]: Finding[K] }
+    }
+  >()
+  const { width, height, durationInFrames } = prepared.video
+  const from = Math.max(0, Math.min(durationInFrames, options.from ?? 0))
+  const to = Math.max(from, Math.min(durationInFrames, options.to ?? durationInFrames))
   const whole: Box = { left: 0, top: 0, right: width, bottom: height }
   const margins =
     typeof options.safeArea === "number"
@@ -845,11 +1024,21 @@ export const check = Effect.fnUntraced(function* <E>(prepared: Composition.Prepa
   // The pictures' natural sizes, which layout sizes them by.
   const sizes = Layout.sizesOf(assets)
   // Where the lines of each text were on the frame before, by the place in the tree and by what they
-  // say, to tell text that holds still from text that moves.
+  // say, to tell text that holds still from text that moves. For a slice starting mid-film, prime
+  // from the latest frame before `from` that builds, matching single-process state.
   let before: Before = { at: new Map(), saying: new Map() }
+  if (from > 0) {
+    for (let prior = from - 1; prior >= 0; prior--) {
+      const built = yield* Effect.exit(prepared.sceneAt(Composition.FrameIndex.make(prior)))
+      if (Exit.isFailure(built)) continue
+      const layout = Layout.lay(built.value, assets.fonts, sizes)
+      before = beforeOf(Svg.layoutFrom(layout, assets.fonts))
+      break
+    }
+  }
   const checked = options.checked ?? (() => Effect.void)
-  for (let frame = 0; frame < prepared.video.durationInFrames; frame++) {
-    yield* checked(frame)
+  for (let frame = from; frame < to; frame++) {
+    yield* checked(frame - from)
     const built = yield* Effect.exit(prepared.sceneAt(Composition.FrameIndex.make(frame)))
     if (Exit.isFailure(built)) {
       const { code, message } = problemOf(Cause.squash(built.cause))
@@ -860,9 +1049,10 @@ export const check = Effect.fnUntraced(function* <E>(prepared: Composition.Prepa
     }
     // The picture, as the renderer lays it out: what can't be laid out is found below, node by node.
     const layout = Layout.lay(built.value, assets.fonts, sizes)
-    // Written as a render writes it, without the pictures: text it couldn't set, once for each node.
+    // Text without a font can only occur when the composition has no default font; otherwise
+    // `Svg.write` always resolves a face (or fails with MissingAsset, which `undeclared` names).
     const stopped =
-      layout.errors.length > 0
+      layout.errors.length > 0 || assets.fonts.defaultFamily !== undefined
         ? undefined
         : yield* Svg.write({
             scene: layout.frame,
@@ -875,7 +1065,7 @@ export const check = Effect.fnUntraced(function* <E>(prepared: Composition.Prepa
             // What else stops writing it, a name it doesn't declare, is found below.
             Effect.orElseSucceed(() => undefined),
           )
-    const laid = Svg.layout(built.value, assets.fonts, sizes)
+    const laid = Svg.layoutFrom(layout, assets.fonts)
     // Text with no font is found in the picture, below, where the layout reaches it. Where it doesn't,
     // as text the layout passes by because it can't show, the render still stops on it: it's broken.
     const unreached =
@@ -908,14 +1098,15 @@ export const check = Effect.fnUntraced(function* <E>(prepared: Composition.Prepa
         seen === undefined && found.text !== undefined && found.missing === undefined
           ? [...picture].find(
               ([, earlier]) =>
-                earlier.code === found.code &&
-                earlier.text === found.text &&
-                earlier.shot === shot &&
-                earlier.lastFrame === frame - 1,
+                earlier.finding.code === found.code &&
+                earlier.finding.text === found.text &&
+                earlier.finding.shot === shot &&
+                earlier.finding.lastFrame === frame - 1,
             )
           : undefined
       if (moved !== undefined) {
         picture.delete(moved[0])
+        moved[1].lastId = id
         picture.set(id, moved[1])
         seen = moved[1]
       }
@@ -923,27 +1114,26 @@ export const check = Effect.fnUntraced(function* <E>(prepared: Composition.Prepa
         // Text that held still from the frame before, and was found so there too, in the same shot.
         const since = sinceBefore && frame > 0 && shotAt(frame - 1) === shot ? frame - 1 : frame
         picture.set(id, {
-          ...found,
-          ...(shot === undefined ? {} : { shot }),
-          firstFrame: since,
-          lastFrame: frame,
-          frames: frame - since + 1,
+          firstId: id,
+          lastId: id,
+          sinceBeforeStart: frame === from && since === frame - 1,
+          finding: {
+            ...found,
+            ...(shot === undefined ? {} : { shot }),
+            firstFrame: since,
+            lastFrame: frame,
+            frames: frame - since + 1,
+          },
         })
-      } else if (seen.lastFrame !== frame) {
+      } else if (seen.finding.lastFrame !== frame) {
         // Found twice in a frame, as two labels missing the same characters are, it's one frame.
         // Back after a gap, held still from the frame before in the same shot, it was there too.
-        const back = sinceBefore && seen.lastFrame < frame - 1 && shotAt(frame - 1) === shot
-        seen.lastFrame = frame
-        seen.frames += back ? 2 : 1
+        const back = sinceBefore && seen.finding.lastFrame < frame - 1 && shotAt(frame - 1) === shot
+        seen.finding.lastFrame = frame
+        seen.finding.frames += back ? 2 : 1
       }
     }
-    before = { at: new Map(), saying: new Map() }
-    for (const { node, text } of laid) {
-      if (text?.lines === undefined || text.whole === undefined) continue
-      const where = { lines: text.lines, whole: text.whole }
-      before.at.set(node, where)
-      before.saying.set(text.text, [...(before.saying.get(text.text) ?? []), where])
-    }
+    before = beforeOf(laid)
     footage.frame(frame, built.value.root, yield* unnestedAt(prepared, footage, frame))
     // Each name once a frame.
     const named = new Map(
@@ -960,8 +1150,75 @@ export const check = Effect.fnUntraced(function* <E>(prepared: Composition.Prepa
       }
     }
   }
-  yield* checked(prepared.video.durationInFrames)
-  const report: Report = {
+  yield* checked(to - from)
+  return {
+    from,
+    to,
+    undeclared: [...undeclared.entries()].map(([id, entry]) => ({ id, entry })),
+    broken: [...broken.entries()].map(([id, entry]) => ({ id, entry })),
+    picture: [...picture.values()],
+    footage: footage.snapshot(),
+  }
+})
+
+/** Combines checked frame slices covering `[0, durationInFrames)` into a complete `Report`. */
+export const merge = Effect.fnUntraced(function* <E>(
+  prepared: Composition.Prepared<E>,
+  parts: ReadonlyArray<Part>,
+): Effect.fn.Return<Report> {
+  const ordered = [...parts].sort((a, b) => a.from - b.from)
+  const undeclared = new Map<string, { -readonly [K in keyof Undeclared]: Undeclared[K] }>()
+  const broken = new Map<string, { -readonly [K in keyof Broken]: Broken[K] }>()
+  const picture = new Map<string, { -readonly [K in keyof Finding]: Finding[K] }>()
+  const footage = watchFootage(prepared, undefined)
+  for (const part of ordered) {
+    for (const { id, entry } of part.undeclared) {
+      const seen = undeclared.get(id)
+      if (seen === undefined) undeclared.set(id, { ...entry })
+      else {
+        seen.lastFrame = Math.max(seen.lastFrame, entry.lastFrame)
+        seen.frames += entry.frames
+      }
+    }
+    for (const { id, entry } of part.broken) {
+      const seen = broken.get(id)
+      if (seen === undefined) broken.set(id, { ...entry })
+      else seen.frames += entry.frames
+    }
+    for (const { firstId, lastId, sinceBeforeStart, finding } of part.picture) {
+      let existingKey: string | undefined = picture.has(firstId) ? firstId : undefined
+      let existing = existingKey === undefined ? undefined : picture.get(existingKey)
+      if (existing === undefined && finding.text !== undefined && finding.missing === undefined) {
+        const createdAt = sinceBeforeStart ? finding.firstFrame + 1 : finding.firstFrame
+        if (createdAt === part.from) {
+          const moved = [...picture].find(
+            ([, earlier]) =>
+              earlier.code === finding.code &&
+              earlier.text === finding.text &&
+              earlier.shot === finding.shot &&
+              earlier.lastFrame === part.from - 1,
+          )
+          if (moved !== undefined) {
+            existingKey = moved[0]
+            existing = moved[1]
+          }
+        }
+      }
+      if (existing !== undefined && existingKey !== undefined) {
+        const overlap = sinceBeforeStart && existing.lastFrame === finding.firstFrame ? 1 : 0
+        existing.lastFrame = Math.max(existing.lastFrame, finding.lastFrame)
+        existing.frames += finding.frames - overlap
+        if (existingKey !== lastId && !picture.has(lastId)) {
+          picture.delete(existingKey)
+          picture.set(lastId, existing)
+        }
+      } else {
+        picture.set(lastId, { ...finding })
+      }
+    }
+    footage.absorb(part.footage)
+  }
+  return {
     frames: prepared.video.durationInFrames,
     undeclared: [...undeclared.values()],
     broken: [...broken.values()],
@@ -971,7 +1228,12 @@ export const check = Effect.fnUntraced(function* <E>(prepared: Composition.Prepa
       ...(yield* Effect.forEach(Scenes.nestsOf(prepared), ([name, nest]) => nestFootage(nest, name))).flat(),
     ],
   }
-  return report
+})
+
+/** Builds the Scene IR of each of a prepared composition's frames, and says what isn't declared and what doesn't fit. */
+export const check = Effect.fnUntraced(function* <E>(prepared: Composition.Prepared<E>, options: Options = {}) {
+  const part = yield* checkRange(prepared, options)
+  return yield* merge(prepared, [part])
 })
 
 /** `corte check` found something: its report is out already. */
